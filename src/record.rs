@@ -1,0 +1,848 @@
+//! Screen and sound capture on a background thread.
+//!
+//! One encoder runs for the whole session. The replay buffer is its compressed output held
+//! in memory; saving a clip only writes those packets to a file.
+//! Capture uses DXGI desktop duplication, so nothing is injected into games.
+use crate::gpu::{self, Screen};
+use crate::encoder::{self, Audio, Muxer, Packet, Pool, Ring, SECOND, Video};
+use crate::media::{self, Format};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::time::{Duration, Instant};
+use std::{collections::VecDeque, thread::JoinHandle};
+use windows::{
+    Win32::Media::MediaFoundation::IMFMediaType,
+    Win32::Media::Audio::*,
+    Win32::System::Com::{CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx},
+    core::{Interface, PCWSTR, Result, implement},
+};
+use windows_sys::Win32::Graphics::Dwm::DwmFlush;
+use windows_sys::Win32::System::Threading::{
+    GetCurrentThread, SetThreadPriority, Sleep, THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_BELOW_NORMAL,
+};
+use windows_sys::Win32::UI::{Input::KeyboardAndMouse::GetAsyncKeyState, WindowsAndMessaging::GetWindowThreadProcessId};
+
+pub const RATE: u32 = 48_000;
+/// Picture heights and frame rates offered in the menus.
+pub const RESOLUTIONS: [u32; 6] = [360, 480, 720, 1080, 1440, 2160];
+pub const RATES: [u32; 7] = [15, 24, 30, 60, 120, 144, 240];
+
+/// Video bits per second: more for a bigger or smoother picture, but less than in proportion.
+pub fn bitrate(height: u32, fps: u32) -> u32 {
+    let size = (height as f64 / 720.0).powf(1.7);
+    let rate = (fps as f64 / 30.0).powf(0.7);
+    (2_500_000.0 * size * rate) as u32
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Config {
+    pub resolution: usize, // index into RESOLUTIONS
+    pub rate: usize,       // index into RATES
+    pub sound: bool,
+    pub mic: bool,
+    pub keep: u32,   // seconds the replay buffer holds
+    pub exact: bool, // re-encode clips so they are exactly `keep` long
+    pub favor_recording: bool, // otherwise the game gets the card and processor first
+    pub monitor: u32,
+    pub window: isize,   // 0 records the whole screen
+    pub app_sound: bool, // only the recorded window's sound
+}
+
+/// The strings are the game or app name that goes into the file name.
+pub enum Command {
+    Clip(String),
+    Start,
+    Stop(String),
+    Quit,
+}
+
+// Live controls: changing them must not restart the recorder and lose the replay buffer.
+pub static GAME_VOLUME: AtomicU32 = AtomicU32::new(100); // percent
+pub static MIC_VOLUME: AtomicU32 = AtomicU32::new(100);
+pub static MIC_MUTED: AtomicBool = AtomicBool::new(false);
+/// Push-to-talk keys packed into bytes; 0 means the mic is always on.
+pub static TALK_KEYS: AtomicU64 = AtomicU64::new(0);
+
+fn mic_volume() -> u32 {
+    let talk = TALK_KEYS.load(Relaxed).to_le_bytes();
+    let held = talk.iter().all(|&k| k == 0 || unsafe { GetAsyncKeyState(k as i32) } < 0);
+    if MIC_MUTED.load(Relaxed) || !held { 0 } else { MIC_VOLUME.load(Relaxed) }
+}
+
+pub enum Event {
+    Saved(PathBuf),
+    Failed(String),
+}
+
+pub struct Recorder {
+    send: Sender<Command>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Recorder {
+    /// `report` is called from the capture thread.
+    pub fn start(config: Config, folder: PathBuf, temp: PathBuf, report: impl Fn(Event) + Clone + Send + 'static) -> Recorder {
+        let (send, receive) = channel();
+        let thread = std::thread::spawn(move || {
+            unsafe {
+                let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            }
+            if let Err(e) = run(config, &folder, &temp, &receive, &report) {
+                report(Event::Failed(format!("Recording stopped: {}", e.message())));
+            }
+            let _ = std::fs::remove_dir_all(&temp);
+        });
+        Recorder { send, thread: Some(thread) }
+    }
+
+    pub fn send(&self, command: Command) {
+        let _ = self.send.send(command); // a dead thread has already reported why
+    }
+
+    /// False once capture has failed.
+    pub fn alive(&self) -> bool {
+        self.thread.as_ref().is_some_and(|t| !t.is_finished())
+    }
+}
+
+impl Drop for Recorder {
+    fn drop(&mut self) {
+        self.send(Command::Quit);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+// ---------------------------------------------------------------- picture
+
+/// Make an exact clip by re-encoding only the frames before the first keyframe inside it
+/// (about a second) and copying the rest untouched.
+#[allow(clippy::too_many_arguments)]
+fn splice(
+    video: &[Packet], audio: &[Packet], kinds: &(Kind, Option<Kind>), format: Format, t0: i64, end: i64, out: &Path,
+    temp: &Path,
+) -> Result<()> {
+    let empty = windows::core::Error::empty;
+    let first = video.first().ok_or_else(empty)?.time;
+    let next = video.iter().position(|p| p.key && p.time > t0).ok_or_else(empty)?;
+    let head = temp.join("head.mp4");
+    let mut muxer = Muxer::create(&head, &kinds.0.0, None, first)?;
+    for p in &video[..next] {
+        muxer.video(p.clone())?;
+    }
+    muxer.finish(video[next].time)?;
+
+    let mut encoder = Video::standalone(format)?;
+    let mut packets = Vec::new();
+    let step = SECOND / format.fps as i64;
+    let mut shown: Option<Vec<u8>> = None; // the picture on screen at the cut
+    let mut started = false;
+    let mut feed = |encoder: &mut Video, packets: &mut Vec<Packet>, picture: &[u8], time: i64| -> Result<()> {
+        encoder.encode(encoder::memory_frame(picture, time, step)?, !started, packets)?;
+        started = true;
+        Ok(())
+    };
+    media::decode_nv12(&head, format.width, format.height, |time, picture| {
+        let time = first + time;
+        // Times are rounded on the way through the file; half a frame absorbs that.
+        if time <= t0 + step / 2 {
+            shown = Some(picture.to_vec());
+            return Ok(());
+        }
+        if let Some(before) = shown.take() {
+            feed(&mut encoder, &mut packets, &before, t0)?;
+        }
+        feed(&mut encoder, &mut packets, picture, time)
+    })?;
+    if let Some(before) = shown.take() {
+        feed(&mut encoder, &mut packets, &before, t0)?;
+    }
+    encoder.drain(&mut packets)?;
+    let _ = std::fs::remove_file(&head);
+    if packets.is_empty() || encoder::header(&encoder.output_type()?) != encoder::header(&kinds.0.0) {
+        return Err(empty()); // the streams would not play as one
+    }
+
+    let mut muxer = Muxer::create(out, &kinds.0.0, kinds.1.as_ref().map(|k| &k.0), t0)?;
+    for p in packets.into_iter().chain(video[next..].iter().cloned()) {
+        muxer.video(p)?;
+    }
+    for p in audio.iter().filter(|p| p.time >= t0) {
+        muxer.audio(p)?;
+    }
+    muxer.finish(end)?;
+    // Play across the join once before trusting it.
+    let seam = (video[next].time - t0) as f64 / SECOND as f64;
+    media::thumbnail(out, seam + 0.05, 64, 36)?;
+    let length = media::duration(out)?;
+    if (length - (end - t0) as f64 / SECOND as f64).abs() > 0.2 {
+        return Err(empty());
+    }
+    Ok(())
+}
+
+/// Write the packets as a clip; for an exact one, trim to the last `exact` seconds.
+#[allow(clippy::too_many_arguments)]
+fn save(
+    video: Vec<Packet>, audio: Vec<Packet>, kinds: (Kind, Option<Kind>), end: i64, out: &Path, exact: Option<f64>,
+    temp: &Path, format: Format,
+) -> Result<()> {
+    if let Some(keep) = exact {
+        let t0 = end - (keep * SECOND as f64) as i64;
+        if video.first().is_some_and(|p| p.time < t0) {
+            let joined = splice(&video, &audio, &kinds, format, t0, end, out, temp);
+            if cfg!(test) {
+                println!("exact cut: {}", if joined.is_ok() { "one second re-encoded" } else { "re-encoding it all" });
+            }
+            if joined.is_ok() {
+                return Ok(());
+            }
+            let _ = std::fs::remove_file(out);
+        }
+    }
+    let start = video.first().map_or(0, |p| p.time);
+    let joined = if exact.is_some() { temp.join(out.file_name().unwrap_or_default()) } else { out.to_path_buf() };
+    let mut muxer = Muxer::create(&joined, &kinds.0.0, kinds.1.as_ref().map(|k| &k.0), start)?;
+    for p in video {
+        muxer.video(p)?;
+    }
+    for p in &audio {
+        muxer.audio(p)?;
+    }
+    muxer.finish(end)?;
+    if let Some(keep) = exact {
+        let length = (end - start) as f64 / SECOND as f64;
+        if length > keep + 0.05 {
+            media::export(&joined, out, length - keep, length, media::Target::Same)?;
+        } else {
+            std::fs::copy(&joined, out).map_err(|_| windows::core::Error::empty())?;
+        }
+        let _ = std::fs::remove_file(joined);
+    }
+    Ok(())
+}
+
+/// A media type handed to the save thread.
+struct Kind(IMFMediaType);
+// SAFETY: a media type is a plain attribute store that nobody changes after it is made.
+unsafe impl Send for Kind {}
+
+/// Width and height of the video for a screen: never enlarged, always even.
+pub fn output_size(width: u32, height: u32, target: u32) -> (u32, u32) {
+    let h = target.min(height);
+    ((width * h / height) & !1, h & !1)
+}
+
+/// Scale a BGRA image down and convert it to NV12 (BT.709, limited range).
+pub fn to_nv12(src: &[u8], (sw, sh): (u32, u32), (dw, dh): (u32, u32), out: &mut Vec<u8>) {
+    let (sw, sh, dw, dh) = (sw as usize, sh as usize, dw as usize, dh as usize);
+    out.resize(dw * dh * 3 / 2, 0);
+    let columns: Vec<(usize, usize)> =
+        (0..dw).map(|x| (x * sw / dw * 4, (x * sw / dw + usize::from(sw > dw)).min(sw - 1) * 4)).collect();
+    let (luma, chroma) = out.split_at_mut(dw * dh);
+    for y in 0..dh {
+        let top = y * sh / dh;
+        let a = &src[top * sw * 4..][..sw * 4];
+        let b = &src[(top + usize::from(sh > dh)).min(sh - 1) * sw * 4..][..sw * 4];
+        for (x, &(l, r)) in columns.iter().enumerate() {
+            // Average a 2 x 2 patch so downscaled text stays readable.
+            let mix = |c: usize| (a[l + c] as i32 + a[r + c] as i32 + b[l + c] as i32 + b[r + c] as i32 + 2) >> 2;
+            let (blue, green, red) = (mix(0), mix(1), mix(2));
+            luma[y * dw + x] = (16 + ((47 * red + 157 * green + 16 * blue + 128) >> 8)) as u8;
+            if y % 2 == 0 && x % 2 == 0 {
+                let at = y / 2 * dw + x;
+                chroma[at] = (128 + ((-26 * red - 86 * green + 112 * blue + 128) >> 8)) as u8;
+                chroma[at + 1] = (128 + ((112 * red - 102 * green - 10 * blue + 128) >> 8)) as u8;
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- sound
+
+struct Source {
+    client: IAudioClient,
+    capture: IAudioCaptureClient,
+    queue: VecDeque<i16>,
+}
+
+impl Source {
+    /// `loopback` records what the speakers play, otherwise the default microphone.
+    /// With `process`, loopback hears only that program and the ones it started.
+    fn open(loopback: bool, process: Option<u32>) -> Result<Source> {
+        unsafe {
+            let client: IAudioClient = match process {
+                Some(id) => process_client(id)?,
+                None => {
+                    let devices: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+                    let device =
+                        devices.GetDefaultAudioEndpoint(if loopback { eRender } else { eCapture }, eConsole)?;
+                    device.Activate(CLSCTX_ALL, None)?
+                }
+            };
+            let format = WAVEFORMATEX {
+                wFormatTag: 1, // PCM
+                nChannels: 2,
+                nSamplesPerSec: RATE,
+                nAvgBytesPerSec: RATE * 4,
+                nBlockAlign: 4,
+                wBitsPerSample: 16,
+                cbSize: 0,
+            };
+            let mut flags = AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+            if loopback {
+                flags |= AUDCLNT_STREAMFLAGS_LOOPBACK;
+            }
+            client.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 10_000_000, 0, &format, None)?;
+            let capture: IAudioCaptureClient = client.GetService()?;
+            client.Start()?;
+            Ok(Source { client, capture, queue: VecDeque::new() })
+        }
+    }
+
+    fn pull(&mut self) {
+        unsafe {
+            while self.capture.GetNextPacketSize().is_ok_and(|n| n > 0) {
+                let (mut data, mut frames, mut flags) = (std::ptr::null_mut(), 0, 0);
+                if self.capture.GetBuffer(&mut data, &mut frames, &mut flags, None, None).is_err() {
+                    break;
+                }
+                let n = frames as usize * 2;
+                if flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0 {
+                    self.queue.extend(std::iter::repeat_n(0, n));
+                } else {
+                    self.queue.extend(std::slice::from_raw_parts(data.cast::<i16>(), n));
+                }
+                let _ = self.capture.ReleaseBuffer(frames);
+            }
+        }
+        // Never let a clock difference build up more than half a second of delay.
+        let extra = self.queue.len().saturating_sub(RATE as usize);
+        self.queue.drain(..extra & !1);
+    }
+}
+
+impl Drop for Source {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = self.client.Stop();
+        }
+    }
+}
+
+#[implement(IActivateAudioInterfaceCompletionHandler)]
+struct Activated(Sender<()>);
+
+impl IActivateAudioInterfaceCompletionHandler_Impl for Activated_Impl {
+    fn ActivateCompleted(&self, _: Option<&IActivateAudioInterfaceAsyncOperation>) -> Result<()> {
+        let _ = self.0.send(());
+        Ok(())
+    }
+}
+
+/// An audio client that hears one process tree (Windows 10 2004 and newer).
+fn process_client(process: u32) -> Result<IAudioClient> {
+    let mut params = AUDIOCLIENT_ACTIVATION_PARAMS {
+        ActivationType: AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
+        Anonymous: AUDIOCLIENT_ACTIVATION_PARAMS_0 {
+            ProcessLoopbackParams: AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS {
+                TargetProcessId: process,
+                ProcessLoopbackMode: PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE,
+            },
+        },
+    };
+    // A PROPVARIANT holding a byte blob (VT_BLOB = 65) that points at `params`.
+    #[repr(C)]
+    struct Blob {
+        kind: u16,
+        reserved: [u16; 3],
+        size: u32,
+        data: *mut u8,
+    }
+    let blob = Blob {
+        kind: 65,
+        reserved: [0; 3],
+        size: size_of::<AUDIOCLIENT_ACTIVATION_PARAMS>() as u32,
+        data: (&raw mut params).cast(),
+    };
+    let (send, receive) = channel();
+    let handler: IActivateAudioInterfaceCompletionHandler = Activated(send).into();
+    unsafe {
+        let operation = ActivateAudioInterfaceAsync(
+            VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK as PCWSTR,
+            &IAudioClient::IID,
+            Some((&raw const blob).cast()),
+            &handler,
+        )?;
+        receive.recv_timeout(Duration::from_secs(3)).map_err(|_| windows::core::Error::empty())?;
+        let (mut status, mut client) = (windows::core::HRESULT(0), None);
+        operation.GetActivateResult(&mut status, &mut client)?;
+        status.ok()?;
+        client.ok_or_else(windows::core::Error::empty)?.cast()
+    }
+}
+
+/// Exactly `samples` stereo samples: the sources mixed, silence where one has nothing.
+/// (Loopback delivers no data at all while nothing is playing.)
+pub fn mix(queues: &mut [(&mut VecDeque<i16>, u32)], samples: usize) -> Vec<i16> {
+    let mut out = vec![0i16; samples * 2];
+    for (q, percent) in queues {
+        let n = q.len().min(out.len());
+        for (slot, sample) in out.iter_mut().zip(q.drain(..n)) {
+            let scaled = (sample as i32 * *percent as i32 / 100).clamp(i16::MIN as i32, i16::MAX as i32);
+            *slot = slot.saturating_add(scaled as i16);
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------- the loop
+
+/// How early a frame may be taken. Screen refreshes and the clock never line up exactly.
+const EARLY: Duration = Duration::from_millis(4);
+
+/// Wait for the next frame by following the screen's refresh. A precise timer here cost a
+/// busy game about 10% of its frame rate in testing; this costs next to nothing.
+fn wait_for(next: Instant) {
+    while Instant::now() + EARLY < next {
+        let started = Instant::now();
+        let waited = unsafe { DwmFlush() } == 0 && started.elapsed() >= Duration::from_millis(1);
+        if !waited {
+            // No refresh to follow (display asleep): the ordinary, coarse sleep.
+            unsafe { Sleep(10) };
+        }
+    }
+}
+
+/// The video size for a picture of `content`: its own shape, capped at `target` tall.
+fn fit_size(content: (u32, u32), target: u32) -> (u32, u32) {
+    let (w, h) = output_size(content.0, content.1, target);
+    // Encoders reject very small pictures; a tiny window gets black bars instead.
+    (w.max(192), h.max(128))
+}
+
+/// Whether `wanted` is different enough from `now` to be worth a new video (3% either way).
+fn size_changed(now: (u32, u32), wanted: (u32, u32)) -> bool {
+    now.0.abs_diff(wanted.0) * 33 > now.0 || now.1.abs_diff(wanted.1) * 33 > now.1
+}
+
+/// Where this recorder's frames are made and encoded.
+struct Pipeline {
+    video: Video,
+    pool: Option<Pool>, // graphics-card frames, for a hardware encoder
+}
+
+fn pipeline(screen: &Screen, format: Format) -> Result<Pipeline> {
+    if screen.on_card()
+        && let Ok(manager) = screen.manager()
+        && let Ok(video) = Video::new(Some(&manager), format)
+        && video.hardware()
+        && let Ok(pool) = Pool::new(&manager, format)
+    {
+        return Ok(Pipeline { video, pool: Some(pool) });
+    }
+    Ok(Pipeline { video: Video::new(None, format)?, pool: None })
+}
+
+fn run(
+    config: Config, folder: &Path, temp: &Path, commands: &Receiver<Command>, report: &(impl Fn(Event) + Clone + Send + 'static),
+) -> Result<()> {
+    media::startup()?;
+    let _ = std::fs::remove_dir_all(temp);
+    std::fs::create_dir_all(temp).and_then(|()| std::fs::create_dir_all(folder))?;
+    let monitors = gpu::monitors();
+    // A monitor that has been unplugged falls back to the main one.
+    let index = if (config.monitor as usize) < monitors.len() { config.monitor } else { 0 };
+    let monitor = monitors.get(index as usize).ok_or_else(windows::core::Error::empty)?;
+    let target = RESOLUTIONS[config.resolution.min(RESOLUTIONS.len() - 1)];
+    let fps = RATES[config.rate.min(RATES.len() - 1)];
+    // Single-window clips take the window's shape.
+    let from = if config.window == 0 { (monitor.width, monitor.height) } else { gpu::window_size(config.window)? };
+    let (mut width, mut height) = fit_size(from, target);
+    let mut format = Format { width, height, fps, bitrate: bitrate(height, fps) };
+    let mut screen = Screen::new(index, config.window, (width, height), fps)?;
+    let mut epoch = 0u32; // changes with the video's size
+    let mut resizing: Option<((u32, u32), Instant)> = None; // a new size, and since when
+    // Game first by default: when the card is full, the recording drops frames, not the game.
+    let (card, thread) =
+        if config.favor_recording { (2, THREAD_PRIORITY_ABOVE_NORMAL) } else { (-2, THREAD_PRIORITY_BELOW_NORMAL) };
+    screen.set_priority(card);
+    unsafe { SetThreadPriority(GetCurrentThread(), thread) };
+
+    let Pipeline { mut video, mut pool } = pipeline(&screen, format)?;
+    if cfg!(test) {
+        let how = if pool.is_some() { "graphics card, no copies" } else { "processor" };
+        println!("encoding on the {how}");
+    }
+    let owner = (config.app_sound && config.window != 0).then(|| {
+        let mut id = 0;
+        unsafe { GetWindowThreadProcessId(config.window as _, &mut id) };
+        id
+    });
+    let mut sources: Vec<(Source, bool)> = [(config.sound, true), (config.mic, false)]
+        .into_iter()
+        .filter(|s| s.0)
+        .filter_map(|(_, loopback)| match Source::open(loopback, owner.filter(|_| loopback)) {
+            Ok(s) => Some((s, loopback)),
+            Err(e) => {
+                let what = if loopback { "computer sound" } else { "the microphone" };
+                report(Event::Failed(format!("Recording without {what}: {}", e.message())));
+                None
+            }
+        })
+        .collect();
+    let with_audio = config.sound || config.mic;
+    let mut sound = if with_audio { Some(Audio::new()?) } else { None };
+
+    let keep = config.keep as i64 * SECOND;
+    let frame_time = SECOND / fps as i64;
+    let mut ring = Ring::default();
+    let mut session: Option<(Muxer, PathBuf)> = None; // a manual recording, written as it happens
+    let mut saving: Vec<JoinHandle<()>> = Vec::new();
+    let mut title = String::new(); // the game being played when a recording stops
+    let mut frames = 0u64; // ticks of the clock, whether or not a picture was encoded
+    let mut samples = 0u64;
+    let mut last_key = -SECOND;
+    let mut changed = true;
+    let (mut nv12, mut bgra) = (Vec::new(), Vec::new());
+    let (mut pictures, mut sounds) = (Vec::new(), Vec::new());
+    let (began, mut encoded) = (Instant::now(), 0u64);
+    let step = Duration::from_secs_f64(1.0 / fps as f64);
+    let mut next = Instant::now();
+
+    loop {
+        let (mut clip, mut start, mut stop, mut quit) = (None, false, false, false);
+        for command in commands.try_iter() {
+            match command {
+                Command::Clip(name) => clip = Some(name),
+                Command::Start => start = true,
+                Command::Stop(name) => {
+                    stop = true;
+                    title = name;
+                }
+                Command::Quit => quit = true,
+            }
+        }
+        stop |= quit && session.is_some(); // never lose a recording on exit
+
+        changed |= screen.update();
+        changed |= screen.pointer_moved();
+        // The benchmark's worst case: treat every frame as new.
+        if cfg!(test) && std::env::var_os("BENCH").is_some() {
+            changed = true;
+        }
+        for (s, _) in &mut sources {
+            s.pull();
+        }
+        // Count the ticks that have passed; the sound follows the same clock.
+        let mut due = 0;
+        while next <= Instant::now() + EARLY && due < fps {
+            due += 1;
+            next += step;
+        }
+        if due > 0 && config.window != 0 {
+            // A game going fullscreen (or back) changes its size: follow it, once it has settled.
+            let wanted = fit_size(screen.content(), target);
+            resizing = match resizing {
+                _ if !size_changed((width, height), wanted) => None,
+                Some((size, since)) if size == wanted => Some((size, since)),
+                _ => Some((wanted, Instant::now())),
+            };
+            if let Some((size, since)) = resizing
+                && since.elapsed() >= Duration::from_secs(1)
+            {
+                let mut last = Vec::new();
+                video.drain(&mut last)?;
+                for mut p in last {
+                    p.epoch = epoch;
+                    ring.video.push_back(p);
+                }
+                (width, height) = size;
+                format = Format { width, height, fps, bitrate: bitrate(height, fps) };
+                screen.set_size(size)?;
+                Pipeline { video, pool } = pipeline(&screen, format)?;
+                epoch += 1;
+                last_key = -SECOND;
+                changed = true;
+                resizing = None;
+                if let Some((muxer, out)) = session.take() {
+                    // One file cannot change size: keep what exists and start another.
+                    let _ = muxer.finish(frames as i64 * frame_time);
+                    report(Event::Saved(out));
+                    start = true;
+                }
+            }
+        }
+        if due > 0 {
+            frames += due as u64;
+            let time = (frames - 1) as i64 * frame_time;
+            // Nothing is encoded for a still screen, except a keyframe every second.
+            let keyframe = time - last_key >= SECOND;
+            if (changed || keyframe) && video.ready() {
+                let input = match &pool {
+                    Some(pool) => match pool.frame()? {
+                        Some((sample, texture)) => {
+                            screen.draw(&texture)?;
+                            unsafe {
+                                sample.SetSampleTime(time)?;
+                                sample.SetSampleDuration(frame_time)?;
+                            }
+                            Some(sample)
+                        }
+                        None => None,
+                    },
+                    None => {
+                        if screen.on_card() {
+                            let _ = screen.nv12(&mut nv12);
+                        } else if screen.bgra(&mut bgra).is_ok() {
+                            let size = (screen.monitor.width, screen.monitor.height);
+                            to_nv12(&bgra, size, (width, height), &mut nv12);
+                        }
+                        nv12.resize((width * height * 3 / 2) as usize, 128);
+                        Some(encoder::memory_frame(&nv12, time, frame_time)?)
+                    }
+                };
+                if let Some(sample) = input {
+                    video.encode(sample, keyframe, &mut pictures)?;
+                    encoded += 1;
+                    changed = false;
+                    if keyframe {
+                        last_key = time;
+                    }
+                }
+            }
+            if let Some(sound) = &mut sound {
+                let target = frames * RATE as u64 / fps as u64;
+                let n = (target - samples) as usize;
+                let mut queues: Vec<(&mut VecDeque<i16>, u32)> = sources
+                    .iter_mut()
+                    .map(|(s, loopback)| (&mut s.queue, if *loopback { GAME_VOLUME.load(Relaxed) } else { mic_volume() }))
+                    .collect();
+                sound.encode(&mix(&mut queues, n), samples, &mut sounds)?;
+                samples = target;
+            }
+        }
+        video.poll(&mut pictures)?;
+        for mut p in pictures.drain(..) {
+            p.epoch = epoch;
+            if let Some((muxer, _)) = &mut session {
+                muxer.video(p.clone())?;
+            }
+            ring.video.push_back(p);
+        }
+        for p in sounds.drain(..) {
+            if let Some((muxer, _)) = &mut session {
+                muxer.audio(&p)?;
+            }
+            ring.audio.push_back(p);
+        }
+        let now = frames as i64 * frame_time;
+        ring.trim(now, keep);
+
+        if start && session.is_none() && !ring.video.is_empty() {
+            // Begin on the newest keyframe, so the file opens with a whole picture.
+            let first = ring.current();
+            let from = ring.video.iter().skip(first).rposition(|p| p.key).map_or(first, |i| i + first);
+            let begins = ring.video[from].time;
+            let out = folder.join(media::file_name("", "Recording"));
+            let kinds = (video.output_type()?, sound.as_ref().map(Audio::output_type).transpose()?);
+            let mut muxer = Muxer::create(&out, &kinds.0, kinds.1.as_ref(), begins)?;
+            for p in ring.video.iter().skip(from) {
+                muxer.video(p.clone())?;
+            }
+            for p in ring.audio.iter().filter(|p| p.time >= begins) {
+                muxer.audio(p)?;
+            }
+            session = Some((muxer, out));
+        }
+        if let Some(name) = clip
+            && !ring.video.is_empty()
+        {
+            let (pictures, audio) = ring.last(now, keep);
+            let kinds = (Kind(video.output_type()?), sound.as_ref().map(Audio::output_type).transpose()?.map(Kind));
+            let out = folder.join(media::file_name(&name, "Clip"));
+            let exact = config.exact.then_some(config.keep as f64);
+            let (temp, report) = (temp.to_path_buf(), report.clone());
+            // Off the capture thread, and behind the game in the scheduler's queue.
+            saving.push(std::thread::spawn(move || {
+                unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
+                match save(pictures, audio, kinds, now, &out, exact, &temp, format) {
+                    Ok(()) => report(Event::Saved(out)),
+                    Err(e) => report(Event::Failed(format!("Could not save the video: {}", e.message()))),
+                }
+            }));
+        }
+        if stop && let Some((muxer, out)) = session.take() {
+            // The file was created before the game's name was known.
+            let named = folder.join(media::file_name(&title, "Recording"));
+            match muxer.finish(now) {
+                Ok(()) => {
+                    let renamed = !title.is_empty() && std::fs::rename(&out, &named).is_ok();
+                    report(Event::Saved(if renamed { named } else { out }));
+                }
+                Err(e) => report(Event::Failed(format!("Could not save the video: {}", e.message()))),
+            }
+        }
+        saving.retain(|t| !t.is_finished());
+        if quit {
+            break;
+        }
+        wait_for(next);
+    }
+    for t in saving {
+        let _ = t.join();
+    }
+    if cfg!(test) {
+        println!(
+            "{width}x{height}: {:.1} pictures encoded a second (of {fps}), replay buffer {} KB",
+            encoded as f64 / began.elapsed().as_secs_f64(), ring.bytes() / 1024
+        );
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_real_size_changes_make_a_new_video() {
+        // Windowed 1342x716 to fullscreen 1920x1080, both at most 720 tall.
+        let windowed = fit_size((1342, 716), 720);
+        let fullscreen = fit_size((1920, 1080), 720);
+        assert_eq!((windowed, fullscreen), ((1342, 716), (1280, 720)));
+        assert!(size_changed(windowed, fullscreen));
+        // A few pixels of window border or a drag in progress is not.
+        assert!(!size_changed((1342, 716), (1340, 716)));
+        assert_eq!(fit_size((100, 80), 720), (192, 128));
+    }
+
+    #[test]
+    fn colors_and_scaling_convert_to_nv12() {
+        // Left half white, right half black.
+        let mut src = vec![0u8; 8 * 4 * 4];
+        for y in 0..4 {
+            for x in 0..4 {
+                src[(y * 8 + x) * 4..][..3].fill(255);
+            }
+        }
+        let mut out = Vec::new();
+        to_nv12(&src, (8, 4), (4, 2), &mut out);
+        assert_eq!(out, [235, 235, 16, 16, 235, 235, 16, 16, 128, 128, 128, 128]);
+        assert_eq!(output_size(1920, 1080, 720), (1280, 720));
+        assert_eq!(output_size(1366, 768, 1080), (1366, 768));
+    }
+
+    #[test]
+    fn mixing_pads_silence_and_saturates() {
+        let mut a: VecDeque<i16> = [30000, -30000].into();
+        let mut b: VecDeque<i16> = [30000, 5, 7, 7].into();
+        assert_eq!(mix(&mut [(&mut a, 100), (&mut b, 100)], 3), [32767, -29995, 7, 7, 0, 0]);
+        assert!(a.is_empty() && b.is_empty());
+        let mut c: VecDeque<i16> = [1000, 20000].into();
+        assert_eq!(mix(&mut [(&mut c, 200)], 1), [2000, 32767]);
+    }
+}
+
+#[cfg(test)]
+mod live {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    fn cpu_seconds() -> f64 {
+        use windows_sys::Win32::System::Threading::*;
+        unsafe {
+            let mut t = [std::mem::zeroed(); 4];
+            let [a, b, c, d] = &mut t;
+            GetProcessTimes(GetCurrentProcess(), a, b, c, d);
+            let ticks = |f: windows_sys::Win32::Foundation::FILETIME| (f.dwHighDateTime as u64) << 32 | f.dwLowDateTime as u64;
+            (ticks(t[2]) + ticks(t[3])) as f64 / 1e7
+        }
+    }
+
+    fn pick_window() -> isize {
+        std::env::var("WINDOW").ok().and_then(|v| v.parse().ok()).unwrap_or(0)
+    }
+
+    fn private_mb() -> usize {
+        use windows_sys::Win32::System::{ProcessStatus::*, Threading::GetCurrentProcess};
+        unsafe {
+            let mut m: PROCESS_MEMORY_COUNTERS_EX = std::mem::zeroed();
+            K32GetProcessMemoryInfo(GetCurrentProcess(), (&raw mut m).cast(), size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32);
+            m.PrivateUsage / 1_000_000
+        }
+    }
+
+    /// Records the real screen and speaker sound into SCREENRUST_TEST_DIR.
+    #[test]
+    #[ignore]
+    fn record_clip_trim_and_shrink() {
+        crate::gfx::gdiplus_start();
+        let out = PathBuf::from(std::env::var_os("SCREENRUST_TEST_DIR").expect("SCREENRUST_TEST_DIR"));
+        let pick = |name: &str, fallback| std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(fallback);
+        let config = Config { resolution: pick("RES", 2), rate: pick("FPS", 2), sound: true, mic: false, keep: 10, exact: std::env::var_os("INSTANT").is_none(), favor_recording: false, monitor: 0, window: pick_window(), app_sound: std::env::var_os("APP").is_some() };
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let seen = events.clone();
+        let cpu = cpu_seconds();
+        let recorder = Recorder::start(config, out.clone(), out.join("temp"), move |e| {
+            seen.lock().unwrap().push(match e {
+                Event::Saved(p) => Ok(p),
+                Event::Failed(m) => Err(m),
+            });
+        });
+        std::thread::sleep(Duration::from_secs(16));
+        println!("memory while recording: {} MB", private_mb());
+        println!("cpu while recording: {:.0}% of one core", (cpu_seconds() - cpu) / 16.0 * 100.0);
+        recorder.send(Command::Clip(String::new()));
+        std::thread::sleep(Duration::from_secs(1));
+        recorder.send(Command::Start);
+        std::thread::sleep(Duration::from_secs(7));
+        recorder.send(Command::Stop("Test Game".into()));
+        std::thread::sleep(Duration::from_secs(2));
+        assert!(recorder.alive());
+        drop(recorder);
+        let events = events.lock().unwrap();
+        println!("{events:?}");
+        let saved: Vec<&PathBuf> = events.iter().filter_map(|e| e.as_ref().ok()).collect();
+        assert_eq!(saved.len(), 2, "a clip and a recording");
+        media::startup().unwrap();
+        for file in &saved {
+            let seconds = media::duration(file).unwrap();
+            let bytes = std::fs::metadata(file).unwrap().len();
+            println!("{}: {seconds:.2} s, {} KB", file.file_name().unwrap().to_string_lossy(), bytes / 1024);
+        }
+        let clip = saved[0];
+        let length = media::duration(clip).unwrap();
+        if config.exact {
+            assert!((9.95..10.15).contains(&length), "exact clip was {length:.2} s");
+        } else {
+            assert!((9.0..16.0).contains(&length));
+        }
+        assert!((5.5..9.0).contains(&media::duration(saved[1]).unwrap()));
+        let trimmed = out.join("trim.mp4");
+        media::export(clip, &trimmed, 2.0, 6.0, media::Target::Same).unwrap();
+        let t = media::duration(&trimmed).unwrap();
+        println!("trim 2..6: {t:.1} s");
+        assert!((3.5..4.6).contains(&t));
+        let small = out.join("small.mp4");
+        let started = Instant::now();
+        media::export(clip, &small, 0.0, media::duration(clip).unwrap(), media::Target::Fit(1_000_000)).unwrap();
+        let bytes = std::fs::metadata(&small).unwrap().len();
+        println!("shrink to 1000 KB: {} KB in {:.1} s", bytes / 1024, started.elapsed().as_secs_f64());
+        assert!(bytes < 1_100_000);
+        let original = std::fs::metadata(clip).unwrap().len();
+        for (name, quality) in [("same", 65), ("tiny", 40)] {
+            let file = out.join(format!("{name}.mp4"));
+            let started = Instant::now();
+            let tallest = if quality > 50 { 4320 } else { 720 };
+            media::export(clip, &file, 0.0, media::duration(clip).unwrap(), media::Target::Quality(quality, tallest)).unwrap();
+            let bytes = std::fs::metadata(&file).unwrap().len();
+            println!("compress '{name}': {} -> {} KB in {:.1} s", original / 1024, bytes / 1024, started.elapsed().as_secs_f64());
+        }
+        println!("hevc on the graphics card: {}", media::has_hevc_encoder());
+        let thumb = media::thumbnail(clip, 3.0, 320, 180).unwrap();
+        crate::gfx::save(&thumb, &out.join("thumb.png")).unwrap();
+    }
+}

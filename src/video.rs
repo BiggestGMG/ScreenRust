@@ -1,0 +1,1548 @@
+//! The library pages (videos and screenshots) with multi-select, and the video controls.
+use crate::gfx::{Bitmap, wide};
+use crate::record::{self, Command, Config, Event, Recorder};
+use crate::{App, app, gpu, hotkey, library, media, player::Player, popup, tray, ui};
+use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering::Relaxed;
+use std::{ptr::null, ptr::null_mut, time::Instant};
+use windows_sys::Win32::{
+    Foundation::*, Graphics::Gdi::*, System::DataExchange::*, System::Memory::*,
+    UI::Controls::Dialogs::*, UI::Input::KeyboardAndMouse::*, UI::Shell::*, UI::WindowsAndMessaging::*,
+};
+
+/// Posted to the window by worker threads; lParam owns a `Box<Message>`.
+pub const WM_VIDEO: u32 = WM_APP + 4;
+pub const CLIP_LENGTHS: [u32; 5] = [15, 30, 60, 120, 300]; // seconds
+const DISCORD_BYTES: u64 = 19_500_000; // the free limit is 20 MB
+const CARD: (i32, i32) = (192, 160); // logical card size
+const THUMB: (i32, i32) = (192, 108);
+const RECORD_TIMER: usize = 2;
+pub const PLAY_TIMER: usize = 4;
+
+pub enum Message {
+    Recorder(Event),
+    Thumbnail(PathBuf, Option<Bitmap>, f64),
+    /// A trim or shrink finished.
+    Exported(Result<PathBuf, String>),
+    Uploaded(Result<String, String>),
+    BackedUp(Result<(), String>),
+    TrimFrames(Vec<Bitmap>),
+}
+
+pub struct Clip {
+    pub path: PathBuf,
+    pub bytes: u64,
+    pub starred: bool,
+}
+
+pub struct Trim {
+    pub path: PathBuf,
+    pub length: f64,
+    pub from: f64,
+    pub to: f64,
+    frames: Vec<Bitmap>,
+    player: Option<Player>,
+    at: f64,            // playback position
+    drag: Option<bool>, // Some(true) while dragging the end handle
+    size: (u32, u32),   // the video's own shape
+    cuts: Vec<(f64, f64)>, // parts to leave out, inside from..to
+}
+
+#[derive(Default)]
+pub struct State {
+    recorder: Option<Recorder>,
+    running: Option<Config>,
+    pub recording: Option<Instant>,
+    pub clips: Vec<Clip>,
+    thumbs: HashMap<PathBuf, (Option<Bitmap>, f64)>,
+    pub selected: BTreeSet<usize>,
+    anchor: usize,                                // where a Shift range starts
+    pub gallery: bool,                            // the grid shows screenshots
+    pub band: Option<(POINT, POINT)>,             // the box being dragged
+    press: Option<(POINT, Option<usize>, BTreeSet<usize>)>, // mouse down: where, card, selection before
+    queue: VecDeque<(PathBuf, usize, f64, u64)>,  // files still to compress
+    last_clip: Option<std::time::SystemTime>,     // newest replay clip (not manual recordings)
+    age_shown: String,                            // the "last clip" text as last drawn
+    scroll: i32,
+    pub trim: Option<Trim>,
+    pub busy: Option<&'static str>, // what a worker thread is doing
+    pub auto: bool,                 // replay switched on because a game is fullscreen
+    away: u32,                      // checks since the game was last seen
+    warned: bool,                   // the storage limit warning was shown
+    pub window: isize,              // a window picked to record; 0 for none
+    game: isize,                    // the game window last seen
+    pub filter: Option<String>,     // show only this game's clips
+    pub games: Vec<String>,
+}
+
+fn window() -> HWND {
+    app(|a| a.main)
+}
+
+/// Run `work` off the UI thread and post its message to the window.
+fn background(work: impl FnOnce() -> Message + Send + 'static) {
+    let target = window() as isize;
+    std::thread::spawn(move || post(target, work()));
+}
+
+fn post(window: isize, message: Message) {
+    let boxed = Box::into_raw(Box::new(message));
+    unsafe {
+        if PostMessageW(window as HWND, WM_VIDEO, 0, boxed as isize) == 0 {
+            drop(Box::from_raw(boxed));
+        }
+    }
+}
+
+// ---------------------------------------------------------------- recording
+
+fn config(a: &App) -> Config {
+    let s = a.settings;
+    Config { resolution: s.resolution, rate: s.rate, sound: s.sound, mic: s.mic, keep: CLIP_LENGTHS[s.length],
+        monitor: s.monitor, window: target(a), app_sound: s.app_sound, exact: s.exact, favor_recording: s.favor_recording,
+    }
+}
+
+/// The window being recorded, or 0 for the whole screen.
+fn target(a: &App) -> isize {
+    if a.settings.follow_game { a.video.game } else { a.video.window }
+}
+
+/// Following a game records nothing until one has been seen: falling back to the
+/// whole screen could capture exactly what window recording is meant to keep out.
+fn has_target(a: &App) -> bool {
+    !a.settings.follow_game || a.video.game != 0
+}
+
+/// Volumes, mute and push-to-talk apply at once, without restarting the recorder.
+pub fn apply_mic() {
+    let s = app(|a| a.settings);
+    record::GAME_VOLUME.store(s.game_volume, Relaxed);
+    record::MIC_VOLUME.store(s.mic_volume, Relaxed);
+    let mut keys = [0u8; 8];
+    if s.talk {
+        keys[..6].copy_from_slice(&s.talk_key);
+    }
+    record::TALK_KEYS.store(u64::from_le_bytes(keys), Relaxed);
+    hotkey::bind(3, if s.mic { s.mute_key } else { hotkey::Combo::default() });
+}
+
+pub fn toggle_mute() {
+    let muted = !record::MIC_MUTED.load(Relaxed);
+    record::MIC_MUTED.store(muted, Relaxed);
+    let (main, dpi, beep) = app(|a| (a.main, a.scale, a.settings.clip_sound));
+    popup::show(main, if muted { "Mic muted" } else { "Mic on" }, dpi);
+    if beep {
+        popup::play_sound();
+    }
+}
+
+/// Title of the window, or "" if it has none.
+fn title(window: isize) -> String {
+    let mut text = [0u16; 200];
+    let len = unsafe { GetWindowTextW(window as HWND, text.as_mut_ptr(), text.len() as i32) }.max(0);
+    String::from_utf16_lossy(&text[..len as usize])
+}
+
+/// The game or app name that goes into a new file's name.
+fn name_now() -> String {
+    let window = app(|a| target(a));
+    let window = if window != 0 { window } else { game_in_front().unwrap_or(0) };
+    library::label(&title(window))
+}
+
+/// Visible top-level windows with a title, for the "what to record" menu.
+pub fn open_windows() -> Vec<(isize, String)> {
+    unsafe extern "system" fn add(window: HWND, list: LPARAM) -> i32 {
+        unsafe {
+            let ex = GetWindowLongW(window, GWL_EXSTYLE) as u32;
+            if IsWindowVisible(window) != 0 && ex & WS_EX_TOOLWINDOW == 0 && GetWindow(window, GW_OWNER).is_null() {
+                let name = title(window as isize);
+                if !name.is_empty() && name != "Program Manager" && !name.starts_with("ScreenRust") {
+                    (*(list as *mut Vec<(isize, String)>)).push((window as isize, name));
+                }
+            }
+            1
+        }
+    }
+    let mut all: Vec<(isize, String)> = Vec::new();
+    unsafe { EnumWindows(Some(add), (&raw mut all) as LPARAM) };
+    all.truncate(20);
+    all
+}
+
+pub fn pick_target(window: isize, follow_game: bool) {
+    app(|a| {
+        a.video.window = window;
+        a.video.game = 0;
+        a.settings.follow_game = follow_game;
+        a.settings.store();
+    });
+    watch_for_game();
+    apply();
+    crate::redraw_all();
+}
+
+pub fn target_label() -> String {
+    let (follow, window) = app(|a| (a.settings.follow_game, a.video.window));
+    match (follow, window) {
+        (true, _) => "Current game".into(),
+        (false, 0) => "Whole screen".into(),
+        (false, w) => title(w).chars().take(14).collect(),
+    }
+}
+
+/// Replay is on by the switch, or because a game is running and auto-start is set.
+fn replaying(a: &App) -> bool {
+    a.settings.replay || a.video.auto
+}
+
+/// Programs that go fullscreen without being games.
+const NOT_GAMES: [&str; 13] = [
+    "chrome", "firefox", "msedge", "librewolf", "brave", "opera", "explorer", "vlc", "mpc-hc64", "discord",
+    "powerpnt", "claude", "video.ui",
+];
+
+/// Whether the window in front looks like a game.
+pub fn looks_like_game(exe: &str, fullscreen: bool) -> bool {
+    let name = exe.rsplit(['\\', '/']).next().unwrap_or(exe).to_lowercase();
+    let name = name.strip_suffix(".exe").unwrap_or(&name);
+    fullscreen && !name.is_empty() && !name.starts_with("screenrust") && !NOT_GAMES.contains(&name)
+}
+
+/// The fullscreen game in front, if any.
+fn game_in_front() -> Option<isize> {
+    use windows_sys::Win32::System::Threading::*;
+    unsafe {
+        let front = GetForegroundWindow();
+        let mut frame: RECT = std::mem::zeroed();
+        if front.is_null() || front == GetDesktopWindow() || front == GetShellWindow() || GetWindowRect(front, &mut frame) == 0 {
+            return None;
+        }
+        let area = windows::Win32::Foundation::RECT {
+            left: frame.left, top: frame.top, right: frame.right, bottom: frame.bottom,
+        };
+        // A maximized window leaves the taskbar showing, so it does not cover its monitor.
+        if !gpu::monitors().iter().any(|m| gpu::covers(m, &area)) {
+            return None;
+        }
+        let mut id = 0;
+        GetWindowThreadProcessId(front, &mut id);
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, id);
+        if process.is_null() {
+            return None;
+        }
+        let mut name = [0u16; 1024];
+        let mut len = name.len() as u32;
+        let ok = QueryFullProcessImageNameW(process, 0, name.as_mut_ptr(), &mut len) != 0;
+        CloseHandle(process);
+        (ok && looks_like_game(&String::from_utf16_lossy(&name[..len as usize]), true)).then_some(front as isize)
+    }
+}
+
+/// "2 min ago", "1 h 5 min ago", "3 days ago".
+pub fn ago(seconds: u64) -> String {
+    match seconds {
+        0..5 => "just now".into(),
+        5..60 => format!("{seconds} s ago"),
+        60..3600 => format!("{} min ago", seconds / 60),
+        3600..86400 => format!("{} h {} min ago", seconds / 3600, seconds % 3600 / 60),
+        _ => format!("{} days ago", seconds / 86400),
+    }
+}
+
+fn last_clip_text(a: &App) -> String {
+    match a.video.last_clip.and_then(|t| t.elapsed().ok()) {
+        Some(since) => format!("Last replay clip: {}", ago(since.as_secs())),
+        None => "No replay clip yet".into(),
+    }
+}
+
+/// The timer over the recorded window: only while replay runs and that window is the one in front.
+pub fn tick_badge() {
+    let (over, text, dpi) = app(|a| {
+        let live = a.settings.badge && a.video.recorder.is_some();
+        let text = match a.video.last_clip.and_then(|t| t.elapsed().ok()) {
+            Some(since) => format!("Clip {}", ago(since.as_secs())),
+            None => "No clip yet".into(),
+        };
+        (if live { target(a) } else { 0 }, text, a.scale)
+    });
+    let window = over as HWND;
+    let in_front = over != 0 && unsafe { GetForegroundWindow() == window && IsIconic(window) == 0 };
+    if in_front {
+        popup::badge(window, &text, dpi);
+    } else {
+        popup::hide_badge();
+    }
+}
+
+/// Redraw the status line when its words changed, so the age keeps counting.
+pub fn tick_age() {
+    let changed = app(|a| {
+        if !a.settings.video || a.video.trim.is_some() {
+            return false;
+        }
+        let now = last_clip_text(a);
+        std::mem::replace(&mut a.video.age_shown, now.clone()) != now
+    });
+    if changed {
+        let area = content_area();
+        let strip = RECT { top: area.bottom - app(|a| 28 * a.scale / 96), ..area };
+        unsafe { InvalidateRect(window(), &strip, 0) };
+    }
+}
+
+/// Called every few seconds: auto-start, following the game, and noticing closed windows.
+pub fn watch_for_game() {
+    let (autostart, follow, window) = app(|a| (a.settings.autostart, a.settings.follow_game, a.video.window));
+    let seen = if autostart || follow { game_in_front() } else { None };
+    let mut changed = app(|a| {
+        let v = &mut a.video;
+        v.away = if seen.is_some() { 0 } else { v.away.saturating_add(1) };
+        // Stay on through a minute of alt-tabbing, so the buffer is not thrown away.
+        let on = autostart && (seen.is_some() || (v.auto && v.away < 20));
+        std::mem::replace(&mut v.auto, on) != on
+    });
+    changed |= app(|a| match seen {
+        Some(game) if follow && game != a.video.game => {
+            a.video.game = game;
+            true
+        }
+        _ => false,
+    });
+    // Start as soon as a minimised target is restored.
+    let idle = app(|a| (a.video.running.is_none() && (replaying(a) || a.video.recording.is_some()) && has_target(a)).then(|| target(a)));
+    changed |= idle.is_some_and(|w| w != 0 && unsafe { IsWindow(w as HWND) != 0 && IsIconic(w as HWND) == 0 });
+    // A closed window cannot be recorded any more.
+    let gone = |w: isize| w != 0 && unsafe { IsWindow(w as HWND) } == 0;
+    if gone(app(|a| a.video.game)) {
+        app(|a| a.video.game = 0);
+        changed = true;
+    }
+    if gone(window) {
+        app(|a| {
+            a.video.window = 0;
+            a.settings.replay = false;
+        });
+        let dpi = app(|a| a.scale);
+        popup::show(crate::window(), "Recorded window closed. Replay is off.", dpi);
+        changed = true;
+    }
+    if changed {
+        apply();
+        crate::redraw_all();
+    }
+}
+
+/// Start, stop or restart the capture thread to match the settings.
+pub fn apply() {
+    let (wanted, running, main, replay, key, record_key, recording) = app(|a| {
+        let alive = a.video.recorder.as_ref().is_some_and(Recorder::alive);
+        let wanted = ((replaying(a) || a.video.recording.is_some()) && has_target(a)).then(|| config(a));
+        (
+            wanted, a.video.running.filter(|_| alive), a.main, replaying(a),
+            a.settings.clip_key, a.settings.record_key, a.video.recording.is_some(),
+        )
+    });
+    // The clip key is only taken over while there is something to clip.
+    hotkey::bind(1, if replay { key } else { hotkey::Combo::default() });
+    hotkey::bind(2, record_key);
+    apply_mic();
+    // A minimised window has no picture to size the video from: wait until it is restored.
+    // (A recorder already running keeps going and repeats the last frame.)
+    let waiting = running.is_none() && wanted.is_some_and(|c| c.window != 0 && unsafe { IsIconic(c.window as HWND) } != 0);
+    let wanted = wanted.filter(|_| !waiting);
+    // Settings changed mid-recording wait until it ends.
+    if wanted != running && !(recording && running.is_some()) {
+        let old = app(|a| a.video.recorder.take());
+        drop(old); // waits for the thread, which saves anything unfinished
+        let recorder = wanted.map(|config| {
+            let target = main as isize;
+            let temp = std::env::temp_dir().join(format!("ScreenRust-replay-{}", std::process::id()));
+            Recorder::start(config, library::videos(), temp, move |e| post(target, Message::Recorder(e)))
+        });
+        app(|a| {
+            a.video.recorder = recorder;
+            a.video.running = wanted;
+        });
+    }
+    if replay {
+        tray::show(main, true);
+    }
+}
+
+pub fn toggle_recording() {
+    if app(|a| a.video.recording.is_some()) {
+        let name = name_now();
+        app(|a| {
+            a.video.recording = None;
+            if let Some(r) = &a.video.recorder {
+                r.send(Command::Stop(name));
+            }
+        });
+        unsafe { KillTimer(window(), RECORD_TIMER) };
+        // With replay off the thread ends here, saving the recording on its way out.
+        apply();
+    } else {
+        if !app(|a| has_target(a)) {
+            crate::message("No game found yet. Open a fullscreen game, or choose something else to record.", MB_ICONINFORMATION);
+            return;
+        }
+        app(|a| a.video.recording = Some(Instant::now()));
+        apply();
+        app(|a| {
+            if let Some(r) = &a.video.recorder {
+                r.send(Command::Start);
+            }
+        });
+        unsafe { SetTimer(window(), RECORD_TIMER, 500, None) };
+    }
+    crate::redraw_all();
+}
+
+pub fn save_clip() {
+    let name = name_now();
+    let asked = app(|a| {
+        let on = replaying(a);
+        if on && let Some(r) = &a.video.recorder {
+            r.send(Command::Clip(name));
+        }
+        on
+    });
+    if !asked {
+        crate::message("Turn on Replay first. It keeps the last moments ready to save.", MB_ICONINFORMATION);
+    }
+}
+
+pub fn record_label() -> String {
+    app(|a| match a.video.recording {
+        Some(since) => {
+            let s = since.elapsed().as_secs();
+            format!("Stop {}:{:02}", s / 60, s % 60)
+        }
+        None => "Record".into(),
+    })
+}
+
+/// Stop capturing before the program exits, keeping an unfinished recording.
+pub fn shutdown() {
+    let recorder = app(|a| a.video.recorder.take());
+    drop(recorder);
+}
+
+// ---------------------------------------------------------------- library
+
+/// Re-read the folder, newest first, and fetch missing thumbnails.
+pub fn refresh() {
+    let stars = library::stars();
+    let gallery = app(|a| a.video.gallery);
+    let folder = if gallery { library::screenshots() } else { library::videos() };
+    let wanted: &[&str] = if gallery { &["png", "jpg", "jpeg", "gif"] } else { &["mp4"] };
+    let mut clips: Vec<(std::time::SystemTime, Clip)> = std::fs::read_dir(folder)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            let path = e.path();
+            let meta = e.metadata().ok()?;
+            let extension = path.extension()?.to_ascii_lowercase();
+            wanted
+                .iter()
+                .any(|w| extension == *w)
+                .then(|| {
+                    let starred = path.file_name().is_some_and(|n| stars.contains(n.to_string_lossy().as_ref()));
+                    (meta.modified().unwrap_or(std::time::UNIX_EPOCH), Clip { path, bytes: meta.len(), starred })
+                })
+        })
+        .collect();
+    clips.sort_by_key(|c| std::cmp::Reverse(c.0));
+    let game_of = |p: &Path| {
+        let stem = p.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+        library::split_name(&stem).0.map(str::to_string)
+    };
+    let mut games: Vec<String> = clips.iter().filter_map(|c| game_of(&c.1.path)).collect();
+    games.sort();
+    games.dedup();
+    let filter = app(|a| {
+        a.video.games = games;
+        a.video.filter = a.video.filter.take().filter(|f| a.video.games.contains(f));
+        a.video.filter.clone()
+    });
+    // Replay clips only; a manual recording is not one. Counted before any game filter.
+    if !gallery {
+        let newest = clips
+            .iter()
+            .filter(|c| c.1.path.file_name().is_some_and(|n| n.to_string_lossy().contains("Clip_")))
+            .map(|c| c.0)
+            .max();
+        app(|a| a.video.last_clip = newest);
+    }
+    clips.retain(|c| filter.is_none() || game_of(&c.1.path) == filter);
+    let missing: Vec<PathBuf> = app(|a| {
+        let chosen: Vec<PathBuf> =
+            a.video.selected.iter().filter_map(|&i| a.video.clips.get(i)).map(|c| c.path.clone()).collect();
+        a.video.clips = clips.into_iter().map(|c| c.1).collect();
+        a.video.selected = (0..a.video.clips.len()).filter(|&i| chosen.contains(&a.video.clips[i].path)).collect();
+        let v = &mut a.video;
+        // shortcut: thumbnails for the newest 60 clips only; page them if libraries get bigger.
+        v.clips.iter().take(60).map(|c| c.path.clone()).filter(|p| !v.thumbs.contains_key(p)).collect()
+    });
+    app(|a| {
+        for p in &missing {
+            a.video.thumbs.insert(p.clone(), (None, 0.0));
+        }
+    });
+    if !missing.is_empty() {
+        let target = window() as isize;
+        std::thread::spawn(move || {
+            let _ = media::startup();
+            for path in missing {
+                let video = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("mp4"));
+                let (image, about) = if video {
+                    let seconds = media::duration(&path).unwrap_or(0.0);
+                    (media::thumbnail(&path, (seconds / 2.0).min(1.0), THUMB.0, THUMB.1).ok(), seconds)
+                } else {
+                    // Screenshots keep their shape; the number is width * 100000 + height.
+                    match crate::gfx::load(&path) {
+                        Ok(full) => (Some(shrunk(&full)), full.w as f64 * 100_000.0 + full.ht as f64),
+                        Err(_) => (None, 0.0),
+                    }
+                };
+                post(target, Message::Thumbnail(path, image, about));
+            }
+        });
+    }
+}
+
+/// A thumbnail-sized copy with the picture's own shape, on black.
+fn shrunk(full: &Bitmap) -> Bitmap {
+    let out = Bitmap::new(THUMB.0, THUMB.1);
+    let k = (THUMB.0 as f64 / full.w as f64).min(THUMB.1 as f64 / full.ht as f64).min(1.0);
+    let (w, h) = (((full.w as f64 * k) as i32).max(1), ((full.ht as f64 * k) as i32).max(1));
+    out.draw(|dc| {
+        ui::fill(dc, &RECT { left: 0, top: 0, right: THUMB.0, bottom: THUMB.1 }, 0xFF000000);
+        full.draw(|src| unsafe {
+            SetStretchBltMode(dc, HALFTONE);
+            StretchBlt(dc, (THUMB.0 - w) / 2, (THUMB.1 - h) / 2, w, h, src, 0, 0, full.w, full.ht, SRCCOPY);
+        });
+    });
+    out
+}
+
+/// The selection after clicking card `i` with Ctrl or Shift held or not.
+pub fn pick(current: &BTreeSet<usize>, anchor: usize, i: usize, ctrl: bool, shift: bool) -> BTreeSet<usize> {
+    if shift {
+        let range = anchor.min(i)..=anchor.max(i);
+        return if ctrl { current.iter().copied().chain(range).collect() } else { range.collect() };
+    }
+    if ctrl {
+        let mut next = current.clone();
+        if !next.remove(&i) {
+            next.insert(i);
+        }
+        return next;
+    }
+    BTreeSet::from([i])
+}
+
+/// (path, bytes, seconds) of everything selected.
+fn chosen_all() -> Vec<(PathBuf, u64, f64)> {
+    app(|a| {
+        a.video
+            .selected
+            .iter()
+            .filter_map(|&i| a.video.clips.get(i))
+            .map(|c| (c.path.clone(), c.bytes, a.video.thumbs.get(&c.path).map_or(0.0, |t| t.1)))
+            .collect()
+    })
+}
+
+/// The selected file, when exactly one is.
+fn selected() -> Option<(PathBuf, u64, f64)> {
+    let mut all = chosen_all();
+    (all.len() == 1).then(|| all.remove(0))
+}
+
+/// How many files are selected (0 while a worker is busy with them).
+pub fn selection_count() -> usize {
+    app(|a| if a.video.busy.is_some() { 0 } else { a.video.selected.len() })
+}
+
+pub fn select_all() {
+    app(|a| a.video.selected = (0..a.video.clips.len()).collect());
+    crate::selection_changed();
+    crate::repaint();
+}
+
+pub fn select_none() {
+    app(|a| a.video.selected.clear());
+    crate::selection_changed();
+    crate::repaint();
+}
+
+/// Open the one selected screenshot in the editor, or play the one selected clip.
+pub fn open_selected() {
+    let Some((path, ..)) = selected() else { return };
+    if app(|a| a.video.gallery) {
+        crate::edit_screenshot(&path);
+    } else {
+        open_trim();
+    }
+}
+
+/// Ask for a new name with the standard save window, then rename in place.
+pub fn rename() {
+    let Some((path, ..)) = selected() else { return };
+    let current: Vec<u16> = path.to_string_lossy().encode_utf16().collect();
+    let mut file = [0u16; 1024];
+    if current.len() >= file.len() {
+        return;
+    }
+    file[..current.len()].copy_from_slice(&current);
+    let filter = wide("MP4 video\0*.mp4\0");
+    let title = wide("Rename clip");
+    let mut ofn: OPENFILENAMEW = unsafe { std::mem::zeroed() };
+    ofn.lStructSize = size_of::<OPENFILENAMEW>() as u32;
+    ofn.hwndOwner = window();
+    ofn.lpstrFilter = filter.as_ptr();
+    ofn.lpstrFile = file.as_mut_ptr();
+    ofn.nMaxFile = file.len() as u32;
+    ofn.lpstrTitle = title.as_ptr();
+    ofn.Flags = OFN_NOCHANGEDIR;
+    if unsafe { GetSaveFileNameW(&mut ofn) } == 0 {
+        return;
+    }
+    let len = file.iter().position(|&c| c == 0).unwrap_or(0);
+    let mut new = PathBuf::from(String::from_utf16_lossy(&file[..len]));
+    if !new.extension().is_some_and(|e| e.eq_ignore_ascii_case("mp4")) {
+        new.as_mut_os_string().push(".mp4");
+    }
+    if new != path {
+        match library::rename(&path, &new) {
+            Ok(()) => app(|a| a.video.selected.clear()),
+            Err(e) => {
+                crate::message(&format!("Could not rename: {e}"), MB_ICONWARNING);
+            }
+        }
+        refresh();
+        crate::redraw_all();
+    }
+}
+
+/// Put the files themselves on the clipboard, ready to paste into Discord or a folder.
+pub fn copy_file() {
+    let chosen = chosen_all();
+    if chosen.is_empty() {
+        return;
+    }
+    let mut list: Vec<u16> = Vec::new();
+    for (path, ..) in &chosen {
+        list.extend(path.to_string_lossy().encode_utf16().chain([0]));
+    }
+    list.push(0);
+    let header = DROPFILES { pFiles: size_of::<DROPFILES>() as u32, pt: POINT { x: 0, y: 0 }, fNC: 0, fWide: 1 };
+    let ok = unsafe {
+        let memory = GlobalAlloc(GMEM_MOVEABLE, size_of::<DROPFILES>() + list.len() * 2);
+        let data = GlobalLock(memory).cast::<u8>();
+        !data.is_null() && {
+            std::ptr::write_unaligned(data.cast(), header);
+            std::ptr::copy_nonoverlapping(list.as_ptr().cast(), data.add(size_of::<DROPFILES>()), list.len() * 2);
+            GlobalUnlock(memory);
+            set_clipboard(15, memory) // CF_HDROP
+        }
+    };
+    if !ok {
+        crate::message("Could not copy the files. Try again.", MB_ICONWARNING);
+    }
+}
+
+fn set_clipboard(format: u32, memory: HANDLE) -> bool {
+    unsafe {
+        if OpenClipboard(window()) == 0 {
+            return false;
+        }
+        EmptyClipboard();
+        let ok = !SetClipboardData(format, memory).is_null();
+        CloseClipboard();
+        ok
+    }
+}
+
+fn copy_text(text: &str) -> bool {
+    let text = wide(text);
+    unsafe {
+        let memory = GlobalAlloc(GMEM_MOVEABLE, text.len() * 2);
+        let data = GlobalLock(memory).cast::<u16>();
+        !data.is_null() && {
+            std::ptr::copy_nonoverlapping(text.as_ptr(), data, text.len());
+            GlobalUnlock(memory);
+            set_clipboard(13, memory) // CF_UNICODETEXT
+        }
+    }
+}
+
+/// Move everything selected to the Recycle Bin, after asking.
+pub fn delete() {
+    let chosen = chosen_all();
+    let question = match chosen.as_slice() {
+        [] => return,
+        [(one, ..)] => format!("Move {} to the Recycle Bin?", one.file_name().unwrap_or_default().to_string_lossy()),
+        many => format!("Move {} files to the Recycle Bin?", many.len()),
+    };
+    if crate::message(&question, MB_YESNO | MB_ICONQUESTION) != IDYES {
+        return;
+    }
+    let failed = chosen.iter().filter(|(path, ..)| !library::recycle(path)).count();
+    if failed > 0 {
+        crate::message(&format!("{failed} could not be deleted. They may be open in another program."), MB_ICONWARNING);
+    }
+    app(|a| a.video.selected.clear());
+    refresh();
+    crate::redraw_all();
+}
+
+fn back_up(paths: Vec<PathBuf>) {
+    background(move || {
+        let result = paths.iter().try_for_each(|p| library::back_up(p));
+        Message::BackedUp(result.map_err(|e| e.to_string()))
+    });
+}
+
+/// Star everything selected; if all are starred already, unstar them.
+/// Starred files are never auto-cleaned and are copied to the backup folder.
+pub fn star() {
+    let chosen = chosen_all();
+    let stars = library::stars();
+    let starred = |p: &Path| p.file_name().is_some_and(|n| stars.contains(n.to_string_lossy().as_ref()));
+    let unstar = chosen.iter().all(|(p, ..)| starred(p));
+    let flip: Vec<PathBuf> = chosen.into_iter().map(|c| c.0).filter(|p| starred(p) == unstar).collect();
+    flip.iter().for_each(|p| {
+        library::toggle_star(p);
+    });
+    if !unstar && !flip.is_empty() {
+        back_up(flip);
+    }
+    refresh();
+    crate::redraw_all();
+}
+
+/// After a new video: warn about, or clean up past, the storage limit.
+fn enforce_limit() {
+    refresh();
+    let (limit, autoclean, clips, warned) = app(|a| {
+        let clips: Vec<(bool, u64)> = a.video.clips.iter().map(|c| (c.starred, c.bytes)).collect();
+        (a.settings.limit_gb as u64 * 1_000_000_000, a.settings.autoclean, clips, a.video.warned)
+    });
+    if clips.iter().map(|c| c.1).sum::<u64>() <= limit {
+        return;
+    }
+    if autoclean {
+        let old: Vec<PathBuf> = app(|a| {
+            library::over_limit(&clips, limit).into_iter().filter_map(|i| Some(a.video.clips.get(i)?.path.clone())).collect()
+        });
+        old.iter().for_each(|p| {
+            library::recycle(p);
+        });
+        refresh();
+    } else if !warned {
+        app(|a| a.video.warned = true);
+        tray::notify(window(), "Your videos are over the storage limit. Delete some, or turn on auto-clean under More.");
+    }
+}
+
+// ---------------------------------------------------------------- shrink, trim, upload
+
+fn export(label: &'static str, input: PathBuf, tag: &str, ranges: Vec<(f64, f64)>, target: media::Target) {
+    let mut name = input.file_stem().unwrap_or_default().to_os_string();
+    name.push(format!("_{tag}.mp4"));
+    let out = input.with_file_name(name);
+    if out.exists() {
+        let text = format!("{} already exists. Replace it?", out.file_name().unwrap_or_default().to_string_lossy());
+        if crate::message(&text, MB_YESNO | MB_ICONQUESTION) != IDYES {
+            return;
+        }
+    }
+    app(|a| a.video.busy = Some(label));
+    crate::redraw_all();
+    background(move || {
+        let size = |p: &Path| std::fs::metadata(p).map_or(0, |m| m.len());
+        let result = media::startup()
+            .and_then(|()| media::export_ranges(&input, &out, &ranges, target))
+            .map_err(|e| e.message())
+            .and_then(|()| {
+                let pointless = matches!(target, media::Target::Quality(..) | media::Target::Hevc(_));
+                if pointless && size(&out) >= size(&input) {
+                    Err("this clip is already as small as that level makes it".into())
+                } else {
+                    Ok(out.clone())
+                }
+            });
+        if result.is_err() {
+            let _ = std::fs::remove_file(&out);
+        }
+        Message::Exported(result)
+    });
+}
+
+/// `level`: 0 fits Discord, 1 looks the same, 2 is small, 3 is HEVC. Several files go in turn.
+pub fn compress(level: usize) {
+    let chosen = chosen_all();
+    let jobs: VecDeque<_> = chosen
+        .into_iter()
+        .filter(|&(_, bytes, seconds)| seconds > 0.0 && (level != 0 || bytes > DISCORD_BYTES))
+        .map(|(path, bytes, seconds)| (path, level, seconds, bytes))
+        .collect();
+    if jobs.is_empty() {
+        if level == 0 {
+            crate::message("Already within Discord's 20 MB limit.", MB_ICONINFORMATION);
+        }
+        return;
+    }
+    app(|a| a.video.queue = jobs);
+    next_job();
+}
+
+fn next_job() {
+    let Some((path, level, seconds, _)) = app(|a| a.video.queue.pop_front()) else { return };
+    let (tag, target) = [
+        ("20MB", media::Target::Fit(DISCORD_BYTES)),
+        ("compressed", media::Target::Quality(65, 4320)),
+        ("small", media::Target::Quality(45, 720)),
+        ("hevc", media::Target::Hevc(60)),
+    ][level.min(3)];
+    export("Compressing...", path, tag, vec![(0.0, seconds)], target);
+}
+
+/// Where the video plays: as large as fits above the timeline, in the video's own shape.
+pub fn screen_rect(area: RECT, dpi: i32, size: (u32, u32)) -> RECT {
+    let px = |v: i32| v * dpi / 96;
+    let strip = timeline_rect(area, dpi);
+    let room = ((area.right - area.left - px(40)).max(px(40)), (strip.top - area.top - px(32)).max(px(40)));
+    let (w, h) = media::fit(size, room);
+    let left = (area.left + area.right - w) / 2;
+    let top = area.top + px(14) + (room.1 - h) / 2;
+    RECT { left, top, right: left + w, bottom: top + h }
+}
+
+fn content_area() -> RECT {
+    let main = window();
+    let mut client: RECT = unsafe { std::mem::zeroed() };
+    unsafe { GetClientRect(main, &mut client) };
+    app(|a| crate::canvas::area(client, a))
+}
+
+/// Run `f` on the player without holding the app state (it can send window messages).
+fn with_player(f: impl FnOnce(&mut Player)) {
+    if let Some(mut player) = app(|a| a.video.trim.as_mut().and_then(|t| t.player.take())) {
+        f(&mut player);
+        app(|a| {
+            if let Some(t) = &mut a.video.trim {
+                t.player = Some(player);
+            }
+        });
+    }
+}
+
+/// Keep the video surface in step with the window size.
+pub fn place_player() {
+    let area = content_area();
+    let r = app(|a| a.video.trim.as_ref().map(|t| screen_rect(area, a.scale, t.size)));
+    if let Some(r) = r {
+        with_player(|p| p.place(r));
+    }
+}
+
+/// The player view: watch the clip and choose what to keep.
+pub fn open_trim() {
+    let Some((path, _, length)) = selected() else { return };
+    if length <= 0.0 {
+        return;
+    }
+    let area = content_area();
+    let shape = media::startup().and_then(|()| media::size(&path)).unwrap_or((16, 9));
+    let r = app(|a| screen_rect(area, a.scale, shape));
+    let player = match Player::open(window(), &path, r) {
+        Ok(p) => p,
+        Err(e) => {
+            crate::message(&format!("Could not play this clip: {}", e.message()), MB_ICONWARNING);
+            return;
+        }
+    };
+    app(|a| {
+        a.video.trim = Some(Trim {
+            path: path.clone(), length, from: 0.0, to: length,
+            frames: Vec::new(), player: Some(player), at: 0.0, drag: None, size: shape, cuts: Vec::new(),
+        })
+    });
+    background(move || {
+        let _ = media::startup();
+        let frames = (0..8)
+            .filter_map(|i| media::thumbnail(&path, length * (i as f64 + 0.5) / 8.0, 128, 72).ok())
+            .collect();
+        Message::TrimFrames(frames)
+    });
+    unsafe { SetTimer(window(), PLAY_TIMER, 100, None) };
+    with_player(Player::play);
+    crate::layout();
+    crate::redraw_all();
+}
+
+pub fn play_pause() {
+    let restart = app(|a| a.video.trim.as_ref().filter(|t| t.at >= t.to - 0.15).map(|t| t.from));
+    with_player(|p| {
+        if p.playing {
+            p.pause();
+        } else {
+            if let Some(from) = restart {
+                p.seek(from);
+            }
+            p.play();
+        }
+    });
+    crate::redraw_all();
+}
+
+pub fn play_label() -> String {
+    let playing = app(|a| a.video.trim.as_ref().is_some_and(|t| t.player.as_ref().is_some_and(|p| p.playing)));
+    if playing { "Pause".into() } else { "Play".into() }
+}
+
+/// Move the playhead, and stop at the end of the kept part.
+pub fn tick() {
+    let Some((end, cuts)) = app(|a| a.video.trim.as_ref().map(|t| (t.to, t.cuts.clone()))) else { return };
+    let mut stopped = false;
+    let mut at = None;
+    with_player(|p| {
+        at = p.position();
+        // Playing the result: jump over what is cut out.
+        if p.playing
+            && let Some(&(_, skip)) = at.and_then(|t| cuts.iter().find(|c| c.0 <= t && t < c.1))
+        {
+            p.seek(skip);
+            at = Some(skip);
+        }
+        if p.playing && at.is_some_and(|t| t >= end - 0.05) {
+            p.pause();
+            stopped = true;
+        }
+    });
+    let moved = app(|a| match (&mut a.video.trim, at) {
+        (Some(t), Some(at)) if (t.at - at).abs() > 0.02 => {
+            t.at = at;
+            true
+        }
+        _ => false,
+    });
+    if stopped {
+        crate::redraw_all();
+    }
+    if moved {
+        let area = content_area();
+        let mut strip = app(|a| timeline_rect(area, a.scale));
+        (strip.left, strip.right) = (area.left, area.right);
+        strip.top -= 16;
+        strip.bottom = area.bottom;
+        unsafe { InvalidateRect(window(), &strip, 0) };
+    }
+}
+
+pub fn close_trim() {
+    unsafe { KillTimer(window(), PLAY_TIMER) };
+    // Taken out first: closing the player sends window messages.
+    let gone = app(|a| a.video.trim.take());
+    drop(gone);
+    crate::layout();
+    crate::redraw_all();
+}
+
+/// What is left of `from..to` once `cuts` are taken out, in order. Slivers under a tenth of a second go.
+pub fn keeps(from: f64, to: f64, cuts: &[(f64, f64)]) -> Vec<(f64, f64)> {
+    let mut cuts = cuts.to_vec();
+    cuts.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let (mut out, mut at) = (Vec::new(), from);
+    for (c0, c1) in cuts {
+        if c0 > at {
+            out.push((at, c0.min(to)));
+        }
+        at = at.max(c1);
+    }
+    if at < to {
+        out.push((at, to));
+    }
+    out.retain(|r| r.1 - r.0 >= 0.1);
+    out
+}
+
+/// Take what the two handles hold out of the video, and open the handles again.
+pub fn cut_out() {
+    app(|a| {
+        if let Some(t) = &mut a.video.trim {
+            // Only the middle of the video can go: cutting all of it would leave nothing.
+            if t.to - t.from >= 0.1 && (t.from > 0.0 || t.to < t.length) {
+                t.cuts.push((t.from, t.to));
+                (t.from, t.to) = (0.0, t.length);
+            }
+        }
+    });
+    crate::redraw_all();
+}
+
+pub fn undo_cut() {
+    app(|a| {
+        if let Some(t) = &mut a.video.trim
+            && let Some((from, to)) = t.cuts.pop()
+        {
+            (t.from, t.to) = (from, to);
+        }
+    });
+    crate::redraw_all();
+}
+
+pub fn save_trim() {
+    let Some((path, ranges)) = app(|a| a.video.trim.as_ref().map(|t| (t.path.clone(), keeps(t.from, t.to, &t.cuts)))) else {
+        return;
+    };
+    if ranges.is_empty() {
+        crate::message("Nothing is left to save.", MB_ICONINFORMATION);
+        return;
+    }
+    close_trim();
+    export("Trimming...", path, "trimmed", ranges, media::Target::Same);
+}
+
+/// `host` 0 is Catbox (kept), 1 is Litterbox (3 days).
+pub fn upload(host: usize) {
+    let Some((path, bytes, _)) = selected() else { return };
+    let (name, limit, address, warning) = if host == 0 {
+        ("Catbox", 200_000_000u64, "https://catbox.moe/user/api.php",
+         "It stays online, and an upload without an account cannot be deleted.")
+    } else {
+        ("Litterbox", 1_000_000_000u64, "https://litterbox.catbox.moe/resources/internals/api.php",
+         "It is deleted after 3 days.")
+    };
+    if bytes > limit {
+        crate::message(&format!("{name} takes files up to {} MB. Trim or shrink it first.", limit / 1_000_000), MB_ICONINFORMATION);
+        return;
+    }
+    let question = format!(
+        "Upload {} to {name}?\n\nAnyone with the link can watch it. {warning}",
+        path.file_name().unwrap_or_default().to_string_lossy()
+    );
+    if crate::message(&question, MB_YESNO | MB_ICONWARNING) != IDYES {
+        return;
+    }
+    app(|a| a.video.busy = Some("Uploading..."));
+    crate::redraw_all();
+    background(move || Message::Uploaded(run_curl(address, (host == 1).then_some("72h"), &path)));
+}
+
+/// Windows ships curl, so uploading needs no extra code.
+fn run_curl(address: &str, keep: Option<&str>, path: &Path) -> Result<String, String> {
+    use std::os::windows::process::CommandExt;
+    const NO_WINDOW: u32 = 0x0800_0000;
+    let system = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+    let mut curl = std::process::Command::new(format!(r"{system}\System32\curl.exe"));
+    curl.creation_flags(NO_WINDOW).args(["--silent", "--show-error", "--fail", "--max-time", "900"]);
+    curl.args(["-F", "reqtype=fileupload"]);
+    if let Some(time) = keep {
+        curl.arg("-F").arg(format!("time={time}"));
+    }
+    curl.arg("-F").arg(format!("fileToUpload=@\"{}\"", path.display())).arg(address);
+    let out = curl.output().map_err(|e| e.to_string())?;
+    let link = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if out.status.success() && link.starts_with("https://") {
+        Ok(link)
+    } else {
+        let error = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        Err(if error.is_empty() { link } else { error })
+    }
+}
+
+// ---------------------------------------------------------------- messages
+
+pub fn handle(message: Message) {
+    let main = window();
+    match message {
+        Message::Recorder(Event::Saved(path)) => {
+            let name = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+            let game = library::split_name(&name).0.unwrap_or("");
+            let (dpi, beep) = app(|a| (a.scale, a.settings.clip_sound));
+            let kind = if name.contains("Recording_") { "Recording" } else { "Clip" };
+            popup::show(unsafe { GetForegroundWindow() }, &format!("{kind} saved  {game}"), dpi);
+            if beep {
+                popup::play_sound();
+            }
+            if kind == "Clip" {
+                app(|a| a.video.last_clip = Some(std::time::SystemTime::now()));
+            }
+            enforce_limit();
+        }
+        Message::Recorder(Event::Failed(text)) => {
+            // A dead recorder means the switches must not claim it is still on.
+            let dead = app(|a| !a.video.recorder.as_ref().is_some_and(Recorder::alive));
+            if dead || text.starts_with("Recording stopped") {
+                app(|a| {
+                    a.video.recording = None;
+                    a.settings.replay = false;
+                });
+                unsafe { KillTimer(main, RECORD_TIMER) };
+                shutdown();
+                app(|a| a.video.running = None);
+                crate::redraw_all();
+            }
+            crate::message(&text, MB_ICONWARNING);
+        }
+        Message::Thumbnail(path, image, seconds) => app(|a| {
+            a.video.thumbs.insert(path, (image, seconds));
+        }),
+        Message::Exported(result) => {
+            app(|a| a.video.busy = None);
+            match result {
+                Ok(_) => enforce_limit(),
+                Err(e) => {
+                    crate::message(&format!("That did not work: {e}"), MB_ICONERROR);
+                }
+            }
+            next_job();
+            crate::redraw_all();
+        }
+        Message::Uploaded(result) => {
+            app(|a| a.video.busy = None);
+            crate::redraw_all();
+            match result {
+                Ok(link) => {
+                    let copied = if copy_text(&link) { "The link is on your clipboard." } else { "" };
+                    crate::message(&format!("Uploaded: {link}\n{copied}"), MB_ICONINFORMATION);
+                }
+                Err(e) => {
+                    crate::message(&format!("The upload failed: {e}"), MB_ICONERROR);
+                }
+            }
+        }
+        Message::BackedUp(result) => {
+            if let Err(e) = result {
+                crate::message(&format!("The backup copy failed: {e}"), MB_ICONWARNING);
+            }
+        }
+        Message::TrimFrames(frames) => app(|a| {
+            if let Some(t) = &mut a.video.trim {
+                t.frames = frames;
+            }
+        }),
+    }
+    crate::repaint();
+}
+
+// ---------------------------------------------------------------- drawing and mouse
+
+/// Card `i` in a grid filling `area`.
+pub fn card_rect(area: RECT, i: usize, scroll: i32, dpi: i32) -> RECT {
+    let px = |v: i32| v * dpi / 96;
+    let gap = px(16);
+    let columns = ((area.right - area.left - gap) / (px(CARD.0) + gap)).max(1) as usize;
+    let used = columns as i32 * (px(CARD.0) + gap) - gap;
+    let left = area.left + (area.right - area.left - used) / 2 + (i % columns) as i32 * (px(CARD.0) + gap);
+    let top = area.top + gap + (i / columns) as i32 * (px(CARD.1) + gap) - scroll;
+    RECT { left, top, right: left + px(CARD.0), bottom: top + px(CARD.1) }
+}
+
+/// The trim timeline strip inside `area`.
+pub fn timeline_rect(area: RECT, dpi: i32) -> RECT {
+    let px = |v: i32| v * dpi / 96;
+    RECT { left: area.left + px(40), top: area.bottom - px(112), right: area.right - px(40), bottom: area.bottom - px(48) }
+}
+
+fn clock(seconds: f64) -> String {
+    format!("{}:{:04.1}", seconds as u64 / 60, seconds % 60.0)
+}
+
+fn blit(dc: HDC, image: &Bitmap, r: RECT) {
+    image.draw(|src| unsafe {
+        SetStretchBltMode(dc, HALFTONE);
+        StretchBlt(dc, r.left, r.top, r.right - r.left, r.bottom - r.top, src, 0, 0, image.w, image.ht, SRCCOPY);
+    });
+}
+
+fn draw_trim(a: &App, t: &Trim, dc: HDC, area: RECT) {
+    let px = |v: i32| v * a.scale / 96;
+    let strip = timeline_rect(area, a.scale);
+    ui::fill(dc, &screen_rect(area, a.scale, t.size), 0xFF000000);
+    let full = (strip.right - strip.left) as f64;
+    let x = |s: f64| strip.left + (s / t.length * full) as i32;
+    ui::fill(dc, &strip, ui::BAR);
+    for (i, frame) in t.frames.iter().enumerate() {
+        let w = (strip.right - strip.left) / 8;
+        let r = RECT { left: strip.left + i as i32 * w, right: strip.left + (i as i32 + 1) * w, ..strip };
+        blit(dc, frame, r);
+    }
+    // Shade what will be cut, then draw the two handles.
+    for (from, to) in [(0.0, t.from), (t.to, t.length)] {
+        let r = RECT { left: x(from), right: x(to), ..strip };
+        if r.right - r.left > 2 {
+            ui::rounded(dc, r, 1.0, 0xC0171311, None); // see-through dark
+        }
+    }
+    for &(from, to) in &t.cuts {
+        let r = RECT { left: x(from), right: x(to), ..strip };
+        ui::rounded(dc, r, 1.0, 0xE0171311, Some(ui::MUTED)); // cut out: dark, outlined
+    }
+    ui::fill(dc, &RECT { left: x(t.from), right: x(t.to), top: strip.top - 3, bottom: strip.top }, ui::ACCENT);
+    ui::fill(dc, &RECT { left: x(t.from), right: x(t.to), top: strip.bottom, bottom: strip.bottom + 3 }, ui::ACCENT);
+    for at in [t.from, t.to] {
+        let handle = RECT { left: x(at) - px(6), right: x(at) + px(6), top: strip.top - px(8), bottom: strip.bottom + px(8) };
+        ui::rounded(dc, handle, px(5) as f32, ui::ACCENT, Some(ui::TEXT));
+    }
+    let head = x(t.at.clamp(0.0, t.length));
+    ui::fill(dc, &RECT { left: head - 1, right: head + 1, top: strip.top - px(4), bottom: strip.bottom + px(4) }, ui::TEXT);
+    let kept: f64 = keeps(t.from, t.to, &t.cuts).iter().map(|r| r.1 - r.0).sum();
+    let text = match t.cuts.len() {
+        0 => format!("Keep {} to {}  ({:.1} s of {:.1} s)", clock(t.from), clock(t.to), kept, t.length),
+        n => format!("Keep {} to {}, {n} cut out  ({:.1} s of {:.1} s)", clock(t.from), clock(t.to), kept, t.length),
+    };
+    let line = RECT { top: strip.bottom + px(14), bottom: strip.bottom + px(38), ..area };
+    ui::text(dc, &text, line, ui::TEXT, DT_CENTER);
+}
+
+pub fn draw(a: &mut App, dc: HDC, area: RECT) {
+    let dpi = a.scale;
+    let px = |v: i32| v * dpi / 96;
+    let line = |top: i32| RECT { top, bottom: top + px(24), ..area };
+    if let Some(t) = &a.video.trim {
+        draw_trim(a, t, dc, area);
+    } else if a.video.clips.is_empty() && a.video.gallery {
+        let mid = (area.top + area.bottom) / 2;
+        ui::text(dc, "No screenshots yet. They appear here when Auto-save is on.", line(mid - px(12)), ui::TEXT, DT_CENTER);
+    } else if a.video.clips.is_empty() {
+        let mid = (area.top + area.bottom) / 2;
+        let first = format!(
+            "Turn on Replay, then press {} to keep the last {} seconds.",
+            hotkey::name(a.settings.clip_key), CLIP_LENGTHS[a.settings.length]
+        );
+        ui::text(dc, &first, line(mid - px(24)), ui::TEXT, DT_CENTER);
+        let second = format!("Or press {} to record.", hotkey::name(a.settings.record_key));
+        ui::text(dc, &second, line(mid + px(2)), ui::MUTED, DT_CENTER);
+    } else {
+        // Keep the scroll inside the content.
+        let rows_bottom = card_rect(area, a.video.clips.len() - 1, 0, dpi).bottom + px(16);
+        a.video.scroll = a.video.scroll.clamp(0, (rows_bottom - area.bottom).max(0));
+        for (i, clip) in a.video.clips.iter().enumerate() {
+            let r = card_rect(area, i, a.video.scroll, dpi);
+            if r.bottom < area.top || r.top > area.bottom {
+                continue;
+            }
+            let chosen = a.video.selected.contains(&i);
+            let back = if chosen { ui::SELECTED } else { ui::BAR };
+            ui::rounded(dc, r, px(10) as f32, back, Some(if chosen { ui::ACCENT } else { ui::LINE }));
+            let picture = RECT { left: r.left + px(4), top: r.top + px(4), right: r.right - px(4), bottom: r.top + px(THUMB.1) };
+            ui::fill(dc, &picture, 0xFF000000);
+            let thumb = a.video.thumbs.get(&clip.path);
+            if let Some((Some(image), _)) = thumb {
+                blit(dc, image, picture);
+            }
+            let name = clip.path.file_stem().unwrap_or_default().to_string_lossy();
+            // "Clip_2026-12-16_21-50-19-677" reads better as "Clip  12-16 21:50".
+            let (game, rest_name) = library::split_name(&name);
+            let parts: Vec<&str> = rest_name.split('_').collect();
+            let title = match parts.as_slice() {
+                [kind, date, time, rest @ ..] if date.len() == 10 && time.len() >= 5 => {
+                    let tag = rest.first().map_or(String::new(), |t| format!("  {t}"));
+                    let what = game.unwrap_or(kind);
+                    format!("{what}  {} {}{tag}", &date[5..], time[..5].replace('-', ":"))
+                }
+                _ => name.to_string(),
+            };
+            let text = |top: i32| RECT { left: r.left + px(10), right: r.right - px(10), top, bottom: top + px(20) };
+            ui::text(dc, &title, text(picture.bottom + px(6)), ui::TEXT, DT_LEFT);
+            let about = thumb.map_or(0.0, |t| t.1);
+            let size = match clip.bytes {
+                small @ 0..100_000 => format!("{} KB", small.div_ceil(1000)),
+                big => format!("{:.1} MB", big as f64 / 1e6),
+            };
+            let info = if a.video.gallery {
+                let (w, h) = ((about / 100_000.0) as u64, about as u64 % 100_000);
+                format!("{w} x {h}   {size}")
+            } else {
+                format!("{}   {size}", clock(about))
+            };
+            ui::text(dc, &info, text(picture.bottom + px(26)), ui::MUTED, DT_LEFT);
+            if clip.starred {
+                let tag = RECT { left: picture.right - px(66), right: picture.right - px(4), top: picture.top + px(4), bottom: picture.top + px(24) };
+                ui::rounded(dc, tag, px(10) as f32, ui::ACCENT, None);
+                ui::text(dc, "Starred", tag, ui::CANVAS, DT_CENTER);
+            }
+        }
+    }
+    if let Some((from, to)) = a.video.band {
+        let r = RECT { left: from.x.min(to.x), top: from.y.min(to.y), right: from.x.max(to.x), bottom: from.y.max(to.y) };
+        if r.right - r.left > 2 && r.bottom - r.top > 2 {
+            ui::rounded(dc, r, 2.0, 0x30D97757, Some(ui::ACCENT));
+        }
+    }
+    let age = last_clip_text(a);
+    let status = match (a.video.busy, a.video.selected.len()) {
+        (Some(busy), _) if a.video.queue.is_empty() => Some(busy.to_string()),
+        (Some(busy), _) => Some(format!("{busy} {} more to go", a.video.queue.len())),
+        (None, n) if n > 1 && a.video.trim.is_none() => Some(format!("{n} selected")),
+        _ if !a.video.gallery && a.video.trim.is_none() => Some(age),
+        _ => None,
+    };
+    if let Some(status) = status {
+        let strip = line(area.bottom - px(28));
+        ui::fill(dc, &strip, ui::BAR);
+        ui::text(dc, &status, strip, ui::TEXT, DT_CENTER);
+    }
+}
+
+/// Which card is under `at`.
+fn card_at(a: &App, area: RECT, at: POINT) -> Option<usize> {
+    (0..a.video.clips.len()).find(|&i| {
+        let r = card_rect(area, i, a.video.scroll, a.scale);
+        at.x >= r.left && at.x < r.right && at.y >= r.top && at.y < r.bottom
+    })
+}
+
+/// Select every card the dragged box touches, on top of what was there.
+fn select_box(a: &mut App, area: RECT, to: POINT) {
+    let Some((from, _, before)) = &a.video.press else { return };
+    let (from, mut picked) = (*from, before.clone());
+    a.video.band = Some((from, to));
+    for i in 0..a.video.clips.len() {
+        let r = card_rect(area, i, a.video.scroll, a.scale);
+        if from.x.min(to.x) < r.right && from.x.max(to.x) > r.left && from.y.min(to.y) < r.bottom && from.y.max(to.y) > r.top {
+            picked.insert(i);
+        }
+    }
+    a.video.selected = picked;
+}
+
+/// Mouse on a library page's content area.
+pub fn mouse(area: RECT, msg: u32, wp: WPARAM, at: POINT) -> bool {
+    let main = window();
+    let (ctrl, shift) = (wp & 0x08 != 0, wp & 0x04 != 0);
+    let dragging_trim = |a: &mut App| {
+        let strip = timeline_rect(area, a.scale);
+        let t = a.video.trim.as_mut()?;
+        let end = t.drag?;
+        let s = ((at.x - strip.left) as f64 / (strip.right - strip.left) as f64 * t.length).clamp(0.0, t.length);
+        if end {
+            t.to = s.max(t.from + 0.5).min(t.length);
+        } else {
+            t.from = s.min(t.to - 0.5).max(0.0);
+        }
+        Some(if end { t.to } else { t.from })
+    };
+    let trimming = app(|a| a.video.trim.is_some());
+    match msg {
+        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK if trimming => {
+            unsafe { SetFocus(main) };
+            let grabbed = app(|a| {
+                let strip = timeline_rect(area, a.scale);
+                let Some(t) = a.video.trim.as_mut() else { return false };
+                if at.y >= strip.top - 12 && at.y <= strip.bottom + 12 {
+                    // Grab whichever handle is nearer.
+                    let s = (at.x - strip.left) as f64 / (strip.right - strip.left) as f64 * t.length;
+                    t.drag = Some((s - t.to).abs() < (s - t.from).abs());
+                }
+                t.drag.is_some()
+            });
+            if grabbed {
+                unsafe { SetCapture(main) };
+                app(dragging_trim);
+            }
+        }
+        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
+            unsafe {
+                SetFocus(main);
+                SetCapture(main);
+            }
+            app(|a| {
+                let hit = card_at(a, area, at);
+                let before = if ctrl || shift { a.video.selected.clone() } else { BTreeSet::new() };
+                match hit {
+                    // Clicking one of several keeps them all, in case this is not just a click.
+                    Some(i) if !(ctrl || shift) && a.video.selected.contains(&i) => {}
+                    Some(i) => {
+                        a.video.selected = pick(&a.video.selected, a.video.anchor, i, ctrl, shift);
+                        if !shift {
+                            a.video.anchor = i;
+                        }
+                    }
+                    None => a.video.selected = before.clone(),
+                }
+                a.video.press = Some((at, hit, before));
+            });
+            crate::selection_changed();
+            let double = msg == WM_LBUTTONDBLCLK && !ctrl && !shift;
+            if double && app(|a| card_at(a, area, at)).is_some() {
+                unsafe { ReleaseCapture() };
+                app(|a| a.video.press = None);
+                open_selected();
+            }
+        }
+        WM_MOUSEMOVE if wp & 1 != 0 && trimming => {
+            app(dragging_trim);
+        }
+        WM_MOUSEMOVE if wp & 1 != 0 => {
+            app(|a| {
+                let far = a.video.press.as_ref().is_some_and(|p| (p.0.x - at.x).abs() + (p.0.y - at.y).abs() > 8);
+                if far || a.video.band.is_some() {
+                    select_box(a, area, at);
+                }
+            });
+            crate::selection_changed();
+        }
+        WM_LBUTTONUP if trimming => {
+            unsafe { ReleaseCapture() };
+            let moved = app(dragging_trim);
+            app(|a| {
+                if let Some(t) = &mut a.video.trim {
+                    t.drag = None;
+                }
+            });
+            if let Some(s) = moved {
+                with_player(|p| {
+                    p.pause();
+                    p.seek(s);
+                });
+                app(|a| {
+                    if let Some(t) = &mut a.video.trim {
+                        t.at = s;
+                    }
+                });
+                crate::redraw_all();
+            }
+        }
+        WM_LBUTTONUP => {
+            unsafe { ReleaseCapture() };
+            app(|a| {
+                let dragged = a.video.band.take().is_some();
+                // A plain click on one of several leaves only that one.
+                if let Some((_, Some(i), before)) = a.video.press.take()
+                    && !dragged
+                    && before.is_empty()
+                    && !ctrl
+                    && !shift
+                {
+                    a.video.selected = BTreeSet::from([i]);
+                    a.video.anchor = i;
+                }
+            });
+            crate::selection_changed();
+        }
+        WM_MOUSEWHEEL => {
+            let steps = ((wp >> 16) as u16 as i16 / 120) as i32;
+            app(|a| a.video.scroll -= steps * 60);
+        }
+        _ => return false,
+    }
+    unsafe { InvalidateRect(main, null(), 0) };
+    true
+}
+
+/// Open the clip folder, creating it first.
+pub fn open_folder() {
+    let dir = if app(|a| a.video.gallery) { library::screenshots() } else { library::videos() };
+    match std::fs::create_dir_all(&dir) {
+        Ok(()) => crate::shell("open", &dir),
+        Err(e) => {
+            crate::message(&e.to_string(), MB_ICONERROR);
+        }
+    }
+}
+
+pub fn upload_site(youtube: bool) {
+    let address = if youtube { "https://www.youtube.com/upload" } else { "https://streamable.com" };
+    unsafe {
+        ShellExecuteW(window(), wide("open").as_ptr(), wide(address).as_ptr(), null(), null_mut(), SW_SHOWNORMAL);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn cuts_leave_the_rest_in_order() {
+        use super::keeps;
+        // 15 s clip, 12 s to 14 s cut out.
+        assert_eq!(keeps(0.0, 15.0, &[(12.0, 14.0)]), [(0.0, 12.0), (14.0, 15.0)]);
+        // Cuts given out of order or overlapping still work; the ends can be trimmed too.
+        assert_eq!(keeps(1.0, 10.0, &[(6.0, 8.0), (2.0, 4.0), (3.0, 5.0)]), [(1.0, 2.0), (5.0, 6.0), (8.0, 10.0)]);
+        // A cut at the start or end leaves one piece; cutting everything leaves none.
+        assert_eq!(keeps(0.0, 15.0, &[(0.0, 3.0)]), [(3.0, 15.0)]);
+        assert!(keeps(0.0, 5.0, &[(0.0, 5.0)]).is_empty());
+    }
+
+    #[test]
+    fn the_viewer_keeps_each_videos_shape() {
+        use super::screen_rect;
+        let area = windows_sys::Win32::Foundation::RECT { left: 0, top: 54, right: 1000, bottom: 560 };
+        for (w, h) in [(1280u32, 720u32), (360, 640), (1000, 1000), (2560, 1080)] {
+            let r = screen_rect(area, 96, (w, h));
+            let (rw, rh) = ((r.right - r.left) as f64, (r.bottom - r.top) as f64);
+            assert!((rw / rh - w as f64 / h as f64).abs() < 0.03, "{w}x{h} came out {rw}x{rh}");
+            assert!(r.left >= 0 && r.right <= 1000 && r.top >= area.top && r.bottom <= area.bottom);
+        }
+    }
+
+    #[test]
+    fn ages_read_naturally() {
+        use super::ago;
+        assert_eq!(ago(2), "just now");
+        assert_eq!(ago(45), "45 s ago");
+        assert_eq!(ago(125), "2 min ago");
+        assert_eq!(ago(3 * 3600 + 5 * 60 + 9), "3 h 5 min ago");
+        assert_eq!(ago(3 * 86400 + 5), "3 days ago");
+    }
+
+    #[test]
+    fn ctrl_adds_shift_ranges_plain_click_replaces() {
+        use super::pick;
+        use std::collections::BTreeSet;
+        let set = |v: &[usize]| v.iter().copied().collect::<BTreeSet<_>>();
+        assert_eq!(pick(&set(&[1, 2]), 1, 5, false, false), set(&[5]));
+        assert_eq!(pick(&set(&[1, 2]), 1, 5, true, false), set(&[1, 2, 5]));
+        assert_eq!(pick(&set(&[1, 2]), 1, 2, true, false), set(&[1]));
+        assert_eq!(pick(&set(&[5]), 5, 2, false, true), set(&[2, 3, 4, 5]));
+        assert_eq!(pick(&set(&[0]), 3, 4, true, true), set(&[0, 3, 4]));
+    }
+
+    #[test]
+    fn fullscreen_games_count_and_browsers_do_not() {
+        use super::looks_like_game;
+        assert!(looks_like_game(r"C:\Games\RobloxPlayerBeta.exe", true));
+        assert!(!looks_like_game(r"C:\Games\RobloxPlayerBeta.exe", false));
+        assert!(!looks_like_game(r"C:\Program Files\LibreWolf\librewolf.exe", true));
+        assert!(!looks_like_game("ScreenRust5.exe", true));
+    }
+}
+
+#[cfg(test)]
+mod live {
+    /// Uploads SCREENRUST_UPLOAD to Litterbox for one hour, the way the app does.
+    #[test]
+    #[ignore]
+    fn litterbox_upload() {
+        let path = std::path::PathBuf::from(std::env::var_os("SCREENRUST_UPLOAD").expect("SCREENRUST_UPLOAD"));
+        let started = std::time::Instant::now();
+        let link = super::run_curl("https://litterbox.catbox.moe/resources/internals/api.php", Some("1h"), &path);
+        println!("link {link:?} in {:.1} s", started.elapsed().as_secs_f64());
+        assert!(link.is_ok());
+    }
+
+    /// Writes a plain grey, silent clip to SCREENRUST_UPLOAD: nothing from this PC is in it.
+    #[test]
+    #[ignore]
+    fn make_blank_clip() {
+        let path = std::path::PathBuf::from(std::env::var_os("SCREENRUST_UPLOAD").expect("SCREENRUST_UPLOAD"));
+        crate::media::startup().unwrap();
+        let format = crate::media::Format { width: 640, height: 360, fps: 30, bitrate: 500_000 };
+        let writer = crate::media::Writer::create(&path, format, true, false).unwrap();
+        let grey = vec![128u8; 640 * 360 * 3 / 2];
+        for frame in 0..90 {
+            writer.video(&grey, frame).unwrap();
+            writer.audio(&[0i16; 3200], frame * 1600).unwrap();
+        }
+        writer.finish().unwrap();
+    }
+}

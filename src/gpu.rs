@@ -1,0 +1,503 @@
+//! Screen or single-window capture that stays on the graphics card: copy, draw the pointer, scale and
+//! convert to NV12 with the card's video processor. Only the small finished frame is read
+//! back. Cards without a video processor use the CPU path instead.
+use crate::pointer::Pointer;
+use std::mem::ManuallyDrop;
+use windows::{
+    Graphics::Capture::{Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession},
+    Graphics::DirectX::{Direct3D11::IDirect3DDevice, DirectXPixelFormat},
+    Win32::Foundation::HWND,
+    Win32::Media::MediaFoundation::{IMFDXGIDeviceManager, MFCreateDXGIDeviceManager},
+    Win32::System::WinRT::Direct3D11::{CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess},
+    Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop,
+    Win32::Foundation::{BOOL, HMODULE, RECT},
+    Win32::Graphics::{Direct3D::D3D_DRIVER_TYPE_UNKNOWN, Direct3D11::*, Dxgi::Common::*, Dxgi::*},
+    core::{Interface, Result, factory},
+};
+use windows_sys::Win32::{Graphics::Gdi::*, UI::WindowsAndMessaging::*};
+
+/// One screen on the main graphics card.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Monitor {
+    pub left: i32,
+    pub top: i32,
+    pub width: u32,
+    pub height: u32,
+    pub hz: u32,
+}
+
+fn adapter() -> Result<IDXGIAdapter1> {
+    unsafe { CreateDXGIFactory1::<IDXGIFactory1>()?.EnumAdapters1(0) }
+}
+
+pub fn monitors() -> Vec<Monitor> {
+    let Ok(adapter) = adapter() else { return Vec::new() };
+    (0..)
+        .map_while(|i| unsafe { adapter.EnumOutputs(i).ok()?.GetDesc().ok() })
+        .map(|d| {
+            let mut mode: DEVMODEW = unsafe { std::mem::zeroed() };
+            mode.dmSize = size_of::<DEVMODEW>() as u16;
+            let found = unsafe { EnumDisplaySettingsW(d.DeviceName.as_ptr(), ENUM_CURRENT_SETTINGS, &mut mode) } != 0;
+            let r = d.DesktopCoordinates;
+            Monitor {
+                left: r.left,
+                top: r.top,
+                width: (r.right - r.left) as u32,
+                height: (r.bottom - r.top) as u32,
+                hz: if found { mode.dmDisplayFrequency } else { 60 },
+            }
+        })
+        .collect()
+}
+
+struct Processor {
+    video: ID3D11VideoContext,
+    processor: ID3D11VideoProcessor,
+    plain: ID3D11VideoProcessorInputView,  // the captured picture as it is
+    marked: ID3D11VideoProcessorInputView, // the copy with the pointer on it
+    brush: ID3D11RenderTargetView,
+    pointer: Pointer,
+    enumerator: ID3D11VideoProcessorEnumerator,
+    drawn: ID3D11Texture2D, // desktop copy the pointer is painted on
+    output: ID3D11Texture2D,
+    staging: ID3D11Texture2D,
+}
+
+/// Where frames come from.
+enum Feed {
+    Desktop(Option<IDXGIOutputDuplication>),
+    /// Windows Graphics Capture: only this window's own pixels, whatever covers it.
+    Window { pool: Direct3D11CaptureFramePool, session: GraphicsCaptureSession },
+}
+
+fn capture_item(window: isize) -> Result<GraphicsCaptureItem> {
+    let interop = factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?;
+    unsafe { interop.CreateForWindow(HWND(window as *mut _)) }
+}
+
+/// Current size of a window as it would be captured.
+pub fn window_size(window: isize) -> Result<(u32, u32)> {
+    let size = capture_item(window)?.Size()?;
+    Ok((size.Width.max(2) as u32, size.Height.max(2) as u32))
+}
+
+/// Largest rectangle with `content`'s shape, centred in `frame`.
+pub fn letterbox(content: (u32, u32), frame: (u32, u32)) -> (i32, i32, i32, i32) {
+    let k = (frame.0 as f64 / content.0.max(1) as f64).min(frame.1 as f64 / content.1.max(1) as f64);
+    let (w, h) = (((content.0 as f64 * k) as i32) & !1, ((content.1 as f64 * k) as i32) & !1);
+    let (x, y) = (((frame.0 as i32 - w) / 2) & !1, ((frame.1 as i32 - h) / 2) & !1);
+    (x, y, x + w, y + h)
+}
+
+pub struct Screen {
+    device: ID3D11Device,
+    context: ID3D11DeviceContext,
+    output_index: u32,
+    pub monitor: Monitor,
+    feed: Feed,
+    canvas: (u32, u32),  // size of `latest`
+    content: (u32, u32), // the part of it that holds the picture
+    latest: ID3D11Texture2D, // last captured image, on the card
+    processor: Option<Processor>,
+    size: (u32, u32), // of the video
+    fps: u32,
+    pointer: (isize, i32, i32), // as last drawn
+}
+
+fn texture(
+    device: &ID3D11Device, (width, height): (u32, u32), format: DXGI_FORMAT, usage: D3D11_USAGE, bind: u32, cpu: u32, misc: u32,
+) -> Result<ID3D11Texture2D> {
+    let desc = D3D11_TEXTURE2D_DESC {
+        Width: width,
+        Height: height,
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: format,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Usage: usage,
+        BindFlags: bind,
+        CPUAccessFlags: cpu,
+        MiscFlags: misc,
+    };
+    let mut out = None;
+    unsafe { device.CreateTexture2D(&desc, None, Some(&mut out))? };
+    out.ok_or_else(windows::core::Error::empty)
+}
+
+fn output_view(
+    device: &ID3D11Device, enumerator: &ID3D11VideoProcessorEnumerator, target: &ID3D11Texture2D,
+) -> Result<ID3D11VideoProcessorOutputView> {
+    let desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
+        ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
+        Anonymous: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 { Texture2D: D3D11_TEX2D_VPOV { MipSlice: 0 } },
+    };
+    let mut view = None;
+    unsafe {
+        let video: ID3D11VideoDevice = device.cast()?;
+        video.CreateVideoProcessorOutputView(target, enumerator, &desc, Some(&mut view))?;
+    }
+    view.ok_or_else(windows::core::Error::empty)
+}
+
+impl Drop for Screen {
+    fn drop(&mut self) {
+        if let Feed::Window { pool, session } = &self.feed {
+            let _ = session.Close();
+            let _ = pool.Close();
+        }
+    }
+}
+
+impl Processor {
+    fn new(
+        device: &ID3D11Device, context: &ID3D11DeviceContext, latest: &ID3D11Texture2D, from: (u32, u32), to: (u32, u32),
+        fps: u32,
+    ) -> Result<Processor> {
+        let bind = D3D11_BIND_RENDER_TARGET.0 as u32;
+        let drawn = texture(device, from, DXGI_FORMAT_B8G8R8A8_UNORM, D3D11_USAGE_DEFAULT, bind, 0, 0)?;
+        let mut brush = None;
+        unsafe { device.CreateRenderTargetView(&drawn, None, Some(&mut brush))? };
+        let output = texture(device, to, DXGI_FORMAT_NV12, D3D11_USAGE_DEFAULT, bind, 0, 0)?;
+        let staging = texture(device, to, DXGI_FORMAT_NV12, D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ.0 as u32, 0)?;
+        unsafe {
+            let video_device: ID3D11VideoDevice = device.cast()?;
+            let video: ID3D11VideoContext = context.cast()?;
+            let rate = DXGI_RATIONAL { Numerator: fps, Denominator: 1 };
+            let content = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
+                InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
+                InputFrameRate: rate,
+                InputWidth: from.0,
+                InputHeight: from.1,
+                OutputFrameRate: rate,
+                OutputWidth: to.0,
+                OutputHeight: to.1,
+                Usage: D3D11_VIDEO_USAGE_PLAYBACK_NORMAL,
+            };
+            let enumerator = video_device.CreateVideoProcessorEnumerator(&content)?;
+            let processor = video_device.CreateVideoProcessor(&enumerator, 0)?;
+            let (mut plain, mut marked) = (None, None);
+            let input_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
+                FourCC: 0,
+                ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
+                Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 { Texture2D: D3D11_TEX2D_VPIV { MipSlice: 0, ArraySlice: 0 } },
+            };
+            video_device.CreateVideoProcessorInputView(latest, &enumerator, &input_desc, Some(&mut plain))?;
+            video_device.CreateVideoProcessorInputView(&drawn, &enumerator, &input_desc, Some(&mut marked))?;
+            // RGB in at full range; BT.709 out at video range (matrix bit 2, range bits 4-5).
+            video.VideoProcessorSetStreamColorSpace(&processor, 0, &D3D11_VIDEO_PROCESSOR_COLOR_SPACE { _bitfield: 0 });
+            video.VideoProcessorSetOutputColorSpace(&processor, &D3D11_VIDEO_PROCESSOR_COLOR_SPACE { _bitfield: 4 | 1 << 4 });
+            let empty = windows::core::Error::empty;
+            Ok(Processor {
+                video,
+                processor,
+                plain: plain.ok_or_else(empty)?,
+                marked: marked.ok_or_else(empty)?,
+                brush: brush.ok_or_else(empty)?,
+                pointer: Pointer::new(device)?,
+                enumerator,
+                drawn,
+                output,
+                staging,
+            })
+        }
+    }
+}
+
+/// Paint the mouse pointer onto a device context whose origin is the monitor's corner.
+fn draw_pointer(dc: HDC, monitor: &Monitor) {
+    unsafe {
+        let mut cursor: CURSORINFO = std::mem::zeroed();
+        cursor.cbSize = size_of::<CURSORINFO>() as u32;
+        if GetCursorInfo(&mut cursor) == 0 || cursor.flags != CURSOR_SHOWING {
+            return;
+        }
+        let mut icon: ICONINFO = std::mem::zeroed();
+        if GetIconInfo(cursor.hCursor, &mut icon) != 0 {
+            let x = cursor.ptScreenPos.x - monitor.left - icon.xHotspot as i32;
+            let y = cursor.ptScreenPos.y - monitor.top - icon.yHotspot as i32;
+            DrawIconEx(dc, x, y, cursor.hCursor, 0, 0, 0, std::ptr::null_mut(), DI_NORMAL);
+            DeleteObject(icon.hbmMask);
+            DeleteObject(icon.hbmColor);
+        }
+    }
+}
+
+impl Screen {
+    fn device() -> Result<(ID3D11Device, ID3D11DeviceContext)> {
+        let adapter: IDXGIAdapter = adapter()?.cast()?;
+        let (mut device, mut context) = (None, None);
+        unsafe {
+            D3D11CreateDevice(
+                &adapter, D3D_DRIVER_TYPE_UNKNOWN, HMODULE::default(), D3D11_CREATE_DEVICE_BGRA_SUPPORT, None,
+                D3D11_SDK_VERSION, Some(&mut device), None, Some(&mut context),
+            )?;
+        }
+        let empty = windows::core::Error::empty;
+        Ok((device.ok_or_else(empty)?, context.ok_or_else(empty)?))
+    }
+
+    /// `size` is the video's width and height. `window` 0 records monitor `output_index`.
+    pub fn new(output_index: u32, window: isize, size: (u32, u32), fps: u32) -> Result<Screen> {
+        let monitor = monitors()
+            .into_iter()
+            .nth(output_index as usize)
+            .ok_or_else(windows::core::Error::empty)?;
+        let (device, context) = Self::device()?;
+        let mut canvas = (monitor.width, monitor.height);
+        let mut content = canvas;
+        let feed = if window == 0 {
+            Feed::Desktop(None)
+        } else {
+            content = window_size(window)?;
+            // Room for the window to be resized while recording.
+            canvas = (canvas.0.max(content.0), canvas.1.max(content.1));
+            let item = capture_item(window)?;
+            let dxgi: IDXGIDevice = device.cast()?;
+            let shared: IDirect3DDevice = unsafe { CreateDirect3D11DeviceFromDXGIDevice(&dxgi)? }.cast()?;
+            let room = windows::Graphics::SizeInt32 { Width: canvas.0 as i32, Height: canvas.1 as i32 };
+            let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
+                &shared, DirectXPixelFormat::B8G8R8A8UIntNormalized, 2, room,
+            )?;
+            let session = pool.CreateCaptureSession(&item)?;
+            session.StartCapture()?;
+            Feed::Window { pool, session }
+        };
+        let bind = D3D11_BIND_RENDER_TARGET.0 as u32;
+        let latest = texture(&device, canvas, DXGI_FORMAT_B8G8R8A8_UNORM, D3D11_USAGE_DEFAULT, bind, 0, 0)?;
+        let processor = Processor::new(&device, &context, &latest, canvas, size, fps).ok();
+        if processor.is_none() && window != 0 {
+            return Err(windows::core::Error::new(
+                windows::Win32::Foundation::E_FAIL,
+                "this graphics card cannot record a single window",
+            ));
+        }
+        let mut screen =
+            Screen { device, context, output_index, monitor, feed, canvas, content, latest, processor, size, fps, pointer: (0, 0, 0) };
+        if window == 0 {
+            screen.connect()?;
+        }
+        Ok(screen)
+    }
+
+    /// -7 to 7: below zero the card finishes a game's work before the recorder's.
+    pub fn set_priority(&self, priority: i32) {
+        // Raising it can need extra rights; failing leaves the normal priority.
+        if let Ok(device) = self.device.cast::<IDXGIDevice>() {
+            let _ = unsafe { device.SetGPUThreadPriority(priority) };
+        }
+    }
+
+    /// The part of the capture that holds the picture (a window's size changes as it does).
+    pub fn content(&self) -> (u32, u32) {
+        self.content
+    }
+
+    /// Resize what the video shows; the capture itself carries on.
+    pub fn set_size(&mut self, size: (u32, u32)) -> Result<()> {
+        self.processor = Some(Processor::new(&self.device, &self.context, &self.latest, self.canvas, size, self.fps)?);
+        self.size = size;
+        Ok(())
+    }
+
+    /// Lets an encoder work on the same device, on the same textures.
+    pub fn manager(&self) -> Result<IMFDXGIDeviceManager> {
+        unsafe {
+            let threads: ID3D11Multithread = self.context.cast()?;
+            let _ = threads.SetMultithreadProtected(BOOL(1));
+            let (mut token, mut manager) = (0, None);
+            MFCreateDXGIDeviceManager(&mut token, &mut manager)?;
+            let manager = manager.ok_or_else(windows::core::Error::empty)?;
+            manager.ResetDevice(&self.device, token)?;
+            Ok(manager)
+        }
+    }
+
+    /// Whether the mouse pointer moved or changed since the last frame drawn.
+    pub fn pointer_moved(&mut self) -> bool {
+        if !matches!(self.feed, Feed::Desktop(_)) {
+            return false; // window capture delivers a new frame for it
+        }
+        let mut cursor: CURSORINFO = unsafe { std::mem::zeroed() };
+        cursor.cbSize = size_of::<CURSORINFO>() as u32;
+        unsafe { GetCursorInfo(&mut cursor) };
+        let shape = if cursor.flags == CURSOR_SHOWING { cursor.hCursor as isize } else { 0 };
+        let now = (shape, cursor.ptScreenPos.x, cursor.ptScreenPos.y);
+        std::mem::replace(&mut self.pointer, now) != now
+    }
+
+    pub fn on_card(&self) -> bool {
+        self.processor.is_some()
+    }
+
+    fn connect(&mut self) -> Result<()> {
+        unsafe {
+            let adapter = self.device.cast::<IDXGIDevice>()?.GetAdapter()?;
+            let output = adapter.EnumOutputs(self.output_index)?.cast::<IDXGIOutput1>()?;
+            self.feed = Feed::Desktop(Some(output.DuplicateOutput(&self.device)?));
+        }
+        Ok(())
+    }
+
+    /// Fetch a new image if the picture changed; otherwise the previous one stays.
+    pub fn update(&mut self) -> bool {
+        match &self.feed {
+            // A minimised window sends nothing, so the last picture repeats.
+            Feed::Window { pool, .. } => {
+                let Ok(frame) = pool.TryGetNextFrame() else { return false };
+                let copied = (|| -> Result<(u32, u32)> {
+                    let size = frame.ContentSize()?;
+                    let access: IDirect3DDxgiInterfaceAccess = frame.Surface()?.cast()?;
+                    let image: ID3D11Texture2D = unsafe { access.GetInterface()? };
+                    let used = (
+                        (size.Width.max(2) as u32).min(self.canvas.0),
+                        (size.Height.max(2) as u32).min(self.canvas.1),
+                    );
+                    let part = D3D11_BOX { left: 0, top: 0, front: 0, right: used.0, bottom: used.1, back: 1 };
+                    unsafe { self.context.CopySubresourceRegion(&self.latest, 0, 0, 0, 0, &image, 0, Some(&part)) };
+                    Ok(used)
+                })();
+                let fresh = copied.is_ok();
+                if let Ok(used) = copied {
+                    self.content = used;
+                }
+                let _ = frame.Close();
+                fresh
+            }
+            Feed::Desktop(duplication) => {
+                // A resolution change, UAC prompt or full-screen switch drops the duplication.
+                let Some(duplication) = duplication.clone() else {
+                    let _ = self.connect();
+                    return false;
+                };
+                let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
+                let mut resource = None;
+                unsafe {
+                    match duplication.AcquireNextFrame(0, &mut info, &mut resource) {
+                        Ok(()) => {}
+                        Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => return false,
+                        Err(_) => {
+                            self.feed = Feed::Desktop(None);
+                            return false;
+                        }
+                    }
+                    let mut fresh = false;
+                    if info.LastPresentTime != 0
+                        && let Some(frame) = resource.and_then(|r| r.cast::<ID3D11Texture2D>().ok())
+                    {
+                        let mut desc = D3D11_TEXTURE2D_DESC::default();
+                        frame.GetDesc(&mut desc);
+                        // shortcut: a clip keeps its starting size; a new resolution needs a recorder restart.
+                        if (desc.Width, desc.Height) == (self.monitor.width, self.monitor.height) {
+                            self.context.CopyResource(&self.latest, &frame);
+                            fresh = true;
+                        }
+                    }
+                    let _ = duplication.ReleaseFrame();
+                    fresh
+                }
+            }
+        }
+    }
+
+    /// Render the current image, scaled and converted on the card, into an NV12 texture.
+    pub fn draw(&mut self, target: &ID3D11Texture2D) -> Result<()> {
+        let p = self.processor.as_mut().ok_or_else(windows::core::Error::empty)?;
+        unsafe {
+            let view = output_view(&self.device, &p.enumerator, target)?;
+            let mut source = p.plain.clone();
+            if let Feed::Desktop(_) = self.feed {
+                // A game that hides the pointer costs no copy at all.
+                let origin = (self.monitor.left, self.monitor.top);
+                if let Some(at) = Pointer::find(origin, (self.monitor.width, self.monitor.height)) {
+                    self.context.CopyResource(&p.drawn, &self.latest);
+                    p.pointer.draw(&self.device, &self.context, &p.brush, at)?;
+                    source = p.marked.clone();
+                }
+            } else {
+                // Window capture already includes the pointer.
+                let area = RECT { left: 0, top: 0, right: self.content.0 as i32, bottom: self.content.1 as i32 };
+                let (left, top, right, bottom) = letterbox(self.content, self.size);
+                p.video.VideoProcessorSetStreamSourceRect(&p.processor, 0, BOOL(1), Some(&area));
+                p.video.VideoProcessorSetStreamDestRect(&p.processor, 0, BOOL(1), Some(&RECT { left, top, right, bottom }));
+            }
+
+            let mut stream = D3D11_VIDEO_PROCESSOR_STREAM {
+                Enable: BOOL(1),
+                pInputSurface: ManuallyDrop::new(Some(source)),
+                ..Default::default()
+            };
+            let done = p.video.VideoProcessorBlt(&p.processor, &view, 0, std::slice::from_ref(&stream));
+            ManuallyDrop::drop(&mut stream.pInputSurface);
+            done?;
+        }
+        Ok(())
+    }
+
+    /// Fill `out` with the current image as NV12 in system memory, for the CPU encoder.
+    pub fn nv12(&mut self, out: &mut Vec<u8>) -> Result<()> {
+        let output = self.processor.as_ref().ok_or_else(windows::core::Error::empty)?.output.clone();
+        self.draw(&output)?;
+        let p = self.processor.as_ref().ok_or_else(windows::core::Error::empty)?;
+        let (width, height) = (self.size.0 as usize, self.size.1 as usize);
+        unsafe {
+            self.context.CopyResource(&p.staging, &p.output);
+            let mut map = D3D11_MAPPED_SUBRESOURCE::default();
+            self.context.Map(&p.staging, 0, D3D11_MAP_READ, 0, Some(&mut map))?;
+            out.resize(width * height * 3 / 2, 0);
+            let pitch = map.RowPitch as usize;
+            for (row, line) in out.chunks_exact_mut(width).enumerate() {
+                // The colour rows follow all the brightness rows.
+                std::ptr::copy_nonoverlapping((map.pData as *const u8).add(row * pitch), line.as_mut_ptr(), width);
+            }
+            debug_assert_eq!(out.len() / width, height * 3 / 2);
+            self.context.Unmap(&p.staging, 0);
+        }
+        Ok(())
+    }
+
+    /// Fallback for cards without a video processor: the image as BGRA with the pointer.
+    pub fn bgra(&self, out: &mut Vec<u8>) -> Result<()> {
+        let size = (self.monitor.width, self.monitor.height);
+        let gdi = texture(
+            &self.device, size, DXGI_FORMAT_B8G8R8A8_UNORM, D3D11_USAGE_DEFAULT, D3D11_BIND_RENDER_TARGET.0 as u32, 0,
+            D3D11_RESOURCE_MISC_GDI_COMPATIBLE.0 as u32,
+        )?;
+        let staging = texture(
+            &self.device, size, DXGI_FORMAT_B8G8R8A8_UNORM, D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ.0 as u32, 0,
+        )?;
+        unsafe {
+            self.context.CopyResource(&gdi, &self.latest);
+            let surface: IDXGISurface1 = gdi.cast()?;
+            let dc = surface.GetDC(BOOL(0))?;
+            draw_pointer(dc.0 as _, &self.monitor);
+            surface.ReleaseDC(None)?;
+            self.context.CopyResource(&staging, &gdi);
+            let mut map = D3D11_MAPPED_SUBRESOURCE::default();
+            self.context.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut map))?;
+            let row = size.0 as usize * 4;
+            out.resize(row * size.1 as usize, 0);
+            for (y, line) in out.chunks_exact_mut(row).enumerate() {
+                std::ptr::copy_nonoverlapping((map.pData as *const u8).add(y * map.RowPitch as usize), line.as_mut_ptr(), row);
+            }
+            self.context.Unmap(&staging, 0);
+        }
+        Ok(())
+    }
+}
+
+/// Whether a window rectangle fills the whole monitor.
+pub fn covers(monitor: &Monitor, r: &RECT) -> bool {
+    r.left <= monitor.left
+        && r.top <= monitor.top
+        && r.right >= monitor.left + monitor.width as i32
+        && r.bottom >= monitor.top + monitor.height as i32
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn letterbox_keeps_the_shape_and_centres() {
+        assert_eq!(super::letterbox((1920, 1080), (1280, 720)), (0, 0, 1280, 720));
+        assert_eq!(super::letterbox((500, 1000), (1280, 720)), (460, 0, 820, 720));
+    }
+}
