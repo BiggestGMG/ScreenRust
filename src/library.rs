@@ -155,15 +155,14 @@ pub fn data_dir() -> PathBuf {
     data()
 }
 
-/// The file where upload services are set up. Made on first use, with a hint inside.
-pub fn upload_settings() -> PathBuf {
-    let path = data().join("upload.txt");
-    if !path.exists() {
-        let _ = std::fs::create_dir_all(data());
-        let hint = "# Paste your Discord webhook URL after discord= and save.\n# Discord: Server Settings > Integrations > Webhooks.\ndiscord=\n";
-        let _ = std::fs::write(&path, hint);
+/// Keep the Discord webhook in upload.txt, or forget it with an empty URL.
+pub fn set_discord_webhook(url: &str) {
+    let url = url.trim();
+    let mut kept: Vec<String> = lines("upload.txt").into_iter().filter(|l| !l.starts_with("discord=")).collect();
+    if !url.is_empty() {
+        kept.push(format!("discord={url}"));
     }
-    path
+    write_lines("upload.txt", kept);
 }
 
 /// The Discord webhook, if one has been set.

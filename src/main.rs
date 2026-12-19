@@ -6,6 +6,7 @@ mod encoder;
 mod gfx;
 mod gpu;
 mod hotkey;
+mod input;
 mod layout;
 mod library;
 mod media;
@@ -1015,7 +1016,7 @@ fn more_menu() {
         Entry::Item(SHOTS_DIR, "Change screenshots folder...", false),
         Entry::Item(VIDEOS_DIR, "Change videos folder...", false),
         Entry::Item(BACKUP_DIR, "Back up starred clips to...", false),
-        Entry::Item(UPLOAD_SETUP, "Upload services (Discord webhook)...", false),
+        Entry::Item(UPLOAD_SETUP, if library::discord_webhook().is_some() { "Change Discord webhook..." } else { "Set Discord webhook..." }, false),
         Entry::Item(SHORTCUT, &shortcut, false),
         Entry::Item(CLIP_SHORTCUT, &clip_shortcut, false),
         Entry::Item(RECORD_SHORTCUT, &record_shortcut, false),
@@ -1535,7 +1536,14 @@ fn command(id: i32) {
             }
         }
         BACKUP_OFF => library::set_folder(library::Folder::Backup, None),
-        UPLOAD_SETUP => shell("open", &library::upload_settings()),
+        UPLOAD_SETUP => {
+            let now = library::discord_webhook().unwrap_or_default();
+            if let Some(url) =
+                input::ask_text("Discord webhook", "Paste the webhook URL from your Discord server settings.", &now)
+            {
+                library::set_discord_webhook(&url);
+            }
+        }
         n if (MONITOR..MONITOR + 8).contains(&n) => {
             store(|s| s.monitor = (n - MONITOR) as u32);
             video::apply();
