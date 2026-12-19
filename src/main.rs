@@ -133,6 +133,7 @@ const INTERFACE_SIZES: [u32; 7] = [75, 90, 100, 110, 125, 150, 175];
 const EXACT: i32 = 227;
 const FAVOR: i32 = 228;
 const BADGE: i32 = 229;
+const FULLSCREEN: i32 = 230;
 
 pub struct App {
     pub settings: Settings,
@@ -163,6 +164,9 @@ pub struct App {
     pub snip: Option<overlay::Snip>,
     pub video: video::State,
     rebinding: usize, // which shortcut is being recorded
+    pub fullscreen: bool, // no bars, the window covers the screen
+    saved_style: u32,     // window style before fullscreen
+    saved_place: Option<WINDOWPLACEMENT>, // where the window was before fullscreen
 }
 
 impl App {
@@ -220,6 +224,7 @@ fn new_app() -> App {
         colors: [3, 0, 5, 3], sizes: [2, 2, 3, 2], shape: ShapeKind::Rect, fill: None, selected: None,
         cropping: None, guide: None, zoom: None, pan: (0, 0), drag: Drag::None, dirty: false,
         auto_path: None, busy: false, from_shortcut: false, was_visible: true, snip: None, video: video::State::default(), rebinding: 0,
+        fullscreen: false, saved_style: 0, saved_place: None,
     }
 }
 
@@ -296,7 +301,6 @@ fn auto_save() {
     let dir = library::screenshots();
     // Annotating rewrites the same file instead of adding one per stroke.
     let path = app(|a| a.auto_path.get_or_insert_with(|| dir.join(new_file_name())).clone());
-    set_title(&format!("ScreenRust - saved {}", path.file_name().unwrap_or_default().to_string_lossy()));
     app(|a| a.dirty = false);
     writer::save(window(), img, path);
 }
@@ -592,7 +596,7 @@ pub fn layout() {
         return; // minimised
     }
     let shown = app(|a| {
-        a.layout = layout::compute(client, a.scale, page(a));
+        a.layout = if a.fullscreen { layout::Layout::default() } else { layout::compute(client, a.scale, page(a)) };
         a.layout.buttons.clone()
     });
     unsafe {
@@ -624,6 +628,9 @@ fn rescale() {
 
 /// Remember where the window is, so it reopens there.
 fn remember_window() {
+    if app(|a| a.fullscreen) {
+        return; // the fullscreen rectangle is not where it should reopen
+    }
     let main = window();
     let mut place: WINDOWPLACEMENT = unsafe { zeroed() };
     place.length = size_of::<WINDOWPLACEMENT>() as u32;
@@ -636,6 +643,44 @@ fn remember_window() {
         s.maximized = place.showCmd == SW_SHOWMAXIMIZED as u32
             || (place.showCmd == SW_SHOWMINIMIZED as u32 && place.flags & WPF_RESTORETOMAXIMIZED != 0);
     });
+}
+
+/// Cover the screen with no frame, or go back to where the window was.
+fn toggle_fullscreen() {
+    let main = window();
+    let on = app(|a| {
+        a.fullscreen = !a.fullscreen;
+        a.fullscreen
+    });
+    unsafe {
+        if on {
+            let mut place: WINDOWPLACEMENT = zeroed();
+            place.length = size_of::<WINDOWPLACEMENT>() as u32;
+            GetWindowPlacement(main, &mut place);
+            let style = GetWindowLongW(main, GWL_STYLE) as u32;
+            app(|a| {
+                a.saved_place = Some(place);
+                a.saved_style = style;
+            });
+            let frame = WS_CAPTION | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU;
+            SetWindowLongW(main, GWL_STYLE, (style & !frame) as i32);
+            let mut info: MONITORINFO = zeroed();
+            info.cbSize = size_of::<MONITORINFO>() as u32;
+            GetMonitorInfoW(MonitorFromWindow(main, MONITOR_DEFAULTTONEAREST), &mut info);
+            let r = info.rcMonitor;
+            SetWindowPos(main, null_mut(), r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_FRAMECHANGED | SWP_NOZORDER);
+        } else {
+            let (style, place) = app(|a| (a.saved_style, a.saved_place.take()));
+            SetWindowLongW(main, GWL_STYLE, style as i32);
+            if let Some(mut place) = place {
+                SetWindowPlacement(main, &mut place);
+            }
+            SetWindowPos(main, null_mut(), 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER);
+        }
+    }
+    layout();
+    video::place_player();
+    redraw_all();
 }
 
 fn label(id: i32) -> String {
@@ -1004,7 +1049,7 @@ fn more_menu() {
         entries.push(Entry::Item(FAVOR, "Prioritize recording over the game", s.favor_recording));
         entries.push(Entry::Item(BADGE, "Show time since last clip over the game", s.badge));
     }
-    entries.extend([Entry::Line, Entry::Sub("Interface size", sizes), Entry::Item(EXIT, "Exit", false)]);
+    entries.extend([Entry::Line, Entry::Sub("Interface size", sizes), Entry::Item(FULLSCREEN, "Fullscreen", false), Entry::Item(EXIT, "Exit", false)]);
     let pick = menu(Some(MORE), &entries);
     if pick > 0 {
         command(pick);
@@ -1165,10 +1210,11 @@ fn command(id: i32) {
         }
         PLAY_PAUSE => video::play_pause(),
         RENAME => video::rename(),
+        FULLSCREEN => toggle_fullscreen(),
         TARGET => {
             let windows = video::open_windows();
             let (follow, picked) = app(|a| (a.settings.follow_game, a.video.window));
-            let mut items = vec!["Whole screen".to_string(), "Current game (fullscreen)".to_string()];
+            let mut items = vec!["Whole screen".to_string(), "Current game (auto-find)".to_string()];
             items.extend(windows.iter().map(|w| format!("Window: {}", w.1.chars().take(50).collect::<String>())));
             let current = if follow { 1 } else { windows.iter().position(|w| w.0 == picked).map_or(0, |i| i + 2) };
             if let Some(i) = choose(TARGET, &items, current) {
@@ -1660,6 +1706,7 @@ fn shortcut(msg: &MSG) -> bool {
         (true, VK_OEM_PLUS | VK_ADD) => ZOOM_IN,
         (true, VK_OEM_MINUS | VK_SUBTRACT) => ZOOM_OUT,
         (true, 0x30) => ZOOM,         // 0
+        (false, VK_F11) => FULLSCREEN,
         (false, VK_SPACE) if app(|a| a.video.trim.is_some()) => {
             video::play_pause();
             return true;
@@ -1696,6 +1743,7 @@ fn shortcut(msg: &MSG) -> bool {
             repaint();
             return true;
         }
+        (false, VK_ESCAPE) if app(|a| a.fullscreen) => FULLSCREEN,
         _ => return false,
     };
     command(id);

@@ -168,11 +168,20 @@ pub fn open_windows() -> Vec<(isize, String)> {
     }
     let mut all: Vec<(isize, String)> = Vec::new();
     unsafe { EnumWindows(Some(add), (&raw mut all) as LPARAM) };
+    // Games you play often come first in the list.
+    let usual = library::usual_games();
+    all.sort_by_key(|(w, _)| process_name(*w).and_then(|e| usual.iter().position(|g| *g == e)).unwrap_or(usize::MAX));
     all.truncate(20);
     all
 }
 
 pub fn pick_target(window: isize, follow_game: bool) {
+    // Picking a game once is enough to find it again, even in a window.
+    if let Some(exe) = process_name(window)
+        && maybe_game(&exe)
+    {
+        library::remember_game(&exe);
+    }
     app(|a| {
         a.video.window = window;
         a.video.game = 0;
@@ -204,31 +213,24 @@ const NOT_GAMES: [&str; 13] = [
     "powerpnt", "claude", "video.ui",
 ];
 
+/// Whether an exe name could be a game at all.
+fn maybe_game(name: &str) -> bool {
+    !name.is_empty() && !name.starts_with("screenrust") && !NOT_GAMES.contains(&name)
+}
+
 /// Whether the window in front looks like a game.
 pub fn looks_like_game(exe: &str, fullscreen: bool) -> bool {
     let name = exe.rsplit(['\\', '/']).next().unwrap_or(exe).to_lowercase();
     let name = name.strip_suffix(".exe").unwrap_or(&name);
-    fullscreen && !name.is_empty() && !name.starts_with("screenrust") && !NOT_GAMES.contains(&name)
+    fullscreen && maybe_game(name)
 }
 
-/// The fullscreen game in front, if any.
-fn game_in_front() -> Option<isize> {
+/// The exe name of a window's process, lowercased and without ".exe".
+fn process_name(window: isize) -> Option<String> {
     use windows_sys::Win32::System::Threading::*;
     unsafe {
-        let front = GetForegroundWindow();
-        let mut frame: RECT = std::mem::zeroed();
-        if front.is_null() || front == GetDesktopWindow() || front == GetShellWindow() || GetWindowRect(front, &mut frame) == 0 {
-            return None;
-        }
-        let area = windows::Win32::Foundation::RECT {
-            left: frame.left, top: frame.top, right: frame.right, bottom: frame.bottom,
-        };
-        // A maximized window leaves the taskbar showing, so it does not cover its monitor.
-        if !gpu::monitors().iter().any(|m| gpu::covers(m, &area)) {
-            return None;
-        }
         let mut id = 0;
-        GetWindowThreadProcessId(front, &mut id);
+        GetWindowThreadProcessId(window as HWND, &mut id);
         let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, id);
         if process.is_null() {
             return None;
@@ -237,7 +239,34 @@ fn game_in_front() -> Option<isize> {
         let mut len = name.len() as u32;
         let ok = QueryFullProcessImageNameW(process, 0, name.as_mut_ptr(), &mut len) != 0;
         CloseHandle(process);
-        (ok && looks_like_game(&String::from_utf16_lossy(&name[..len as usize]), true)).then_some(front as isize)
+        if !ok {
+            return None;
+        }
+        let path = String::from_utf16_lossy(&name[..len as usize]);
+        let file = path.rsplit(['\\', '/']).next().unwrap_or(&path).to_lowercase();
+        Some(file.strip_suffix(".exe").unwrap_or(&file).to_string())
+    }
+}
+
+/// The game in front: a fullscreen one, or one you play often, even in a window.
+fn game_in_front() -> Option<isize> {
+    unsafe {
+        let front = GetForegroundWindow();
+        if front.is_null() || front == GetDesktopWindow() || front == GetShellWindow() {
+            return None;
+        }
+        let exe = process_name(front as isize)?;
+        let mut frame: RECT = std::mem::zeroed();
+        // A maximized window leaves the taskbar showing, so it does not cover its monitor.
+        let fullscreen = GetWindowRect(front, &mut frame) != 0
+            && gpu::monitors().iter().any(|m| gpu::covers(m, &windows::Win32::Foundation::RECT {
+                left: frame.left, top: frame.top, right: frame.right, bottom: frame.bottom,
+            }));
+        if looks_like_game(&exe, fullscreen) || library::usual_games().contains(&exe) {
+            library::remember_game(&exe);
+            return Some(front as isize);
+        }
+        None
     }
 }
 
@@ -601,8 +630,9 @@ pub fn rename() {
         return;
     }
     file[..current.len()].copy_from_slice(&current);
-    let filter = wide("MP4 video\0*.mp4\0");
-    let title = wide("Rename clip");
+    let gallery = app(|a| a.video.gallery);
+    let filter = wide(if gallery { "Images\0*.png;*.jpg;*.jpeg;*.gif\0" } else { "MP4 video\0*.mp4\0" });
+    let title = wide(if gallery { "Rename screenshot" } else { "Rename clip" });
     let mut ofn: OPENFILENAMEW = unsafe { std::mem::zeroed() };
     ofn.lStructSize = size_of::<OPENFILENAMEW>() as u32;
     ofn.hwndOwner = window();
@@ -616,8 +646,10 @@ pub fn rename() {
     }
     let len = file.iter().position(|&c| c == 0).unwrap_or(0);
     let mut new = PathBuf::from(String::from_utf16_lossy(&file[..len]));
-    if !new.extension().is_some_and(|e| e.eq_ignore_ascii_case("mp4")) {
-        new.as_mut_os_string().push(".mp4");
+    // A name typed without an extension keeps the file's own.
+    if new.extension().is_none() && let Some(ext) = path.extension() {
+        new.as_mut_os_string().push(".");
+        new.as_mut_os_string().push(ext);
     }
     if new != path {
         match library::rename(&path, &new) {
@@ -818,11 +850,16 @@ fn next_job() {
 /// Where the video plays: as large as fits above the timeline, in the video's own shape.
 pub fn screen_rect(area: RECT, dpi: i32, size: (u32, u32)) -> RECT {
     let px = |v: i32| v * dpi / 96;
-    let strip = timeline_rect(area, dpi);
-    let room = ((area.right - area.left - px(40)).max(px(40)), (strip.top - area.top - px(32)).max(px(40)));
+    let fullscreen = crate::app(|a| a.fullscreen);
+    let room = if fullscreen {
+        ((area.right - area.left).max(px(40)), (area.bottom - area.top).max(px(40)))
+    } else {
+        let strip = timeline_rect(area, dpi);
+        ((area.right - area.left - px(40)).max(px(40)), (strip.top - area.top - px(32)).max(px(40)))
+    };
     let (w, h) = media::fit(size, room);
     let left = (area.left + area.right - w) / 2;
-    let top = area.top + px(14) + (room.1 - h) / 2;
+    let top = area.top + (room.1 - h) / 2 + if fullscreen { 0 } else { px(14) };
     RECT { left, top, right: left + w, bottom: top + h }
 }
 
@@ -1169,6 +1206,9 @@ fn draw_trim(a: &App, t: &Trim, dc: HDC, area: RECT) {
     let px = |v: i32| v * a.scale / 96;
     let strip = timeline_rect(area, a.scale);
     ui::fill(dc, &screen_rect(area, a.scale, t.size), 0xFF000000);
+    if crate::app(|a| a.fullscreen) {
+        return; // watching only: no timeline
+    }
     let full = (strip.right - strip.left) as f64;
     let x = |s: f64| strip.left + (s / t.length * full) as i32;
     ui::fill(dc, &strip, ui::BAR);
@@ -1333,7 +1373,7 @@ pub fn mouse(area: RECT, msg: u32, wp: WPARAM, at: POINT) -> bool {
         }
         Some(if end { t.to } else { t.from })
     };
-    let trimming = app(|a| a.video.trim.is_some());
+    let trimming = app(|a| a.video.trim.is_some() && !a.fullscreen);
     match msg {
         WM_LBUTTONDOWN | WM_LBUTTONDBLCLK if trimming => {
             unsafe { SetFocus(main) };
@@ -1483,6 +1523,19 @@ mod tests {
             assert!((rw / rh - w as f64 / h as f64).abs() < 0.03, "{w}x{h} came out {rw}x{rh}");
             assert!(r.left >= 0 && r.right <= 1000 && r.top >= area.top && r.bottom <= area.bottom);
         }
+    }
+
+    #[test]
+    fn fullscreen_uses_the_whole_area() {
+        use super::screen_rect;
+        let area = windows_sys::Win32::Foundation::RECT { left: 0, top: 0, right: 1000, bottom: 560 };
+        crate::app(|a| a.fullscreen = true);
+        let r = screen_rect(area, 96, (1280, 720));
+        crate::app(|a| a.fullscreen = false);
+        let (w, h) = ((r.right - r.left) as f64, (r.bottom - r.top) as f64);
+        assert!((w / h - 16.0 / 9.0).abs() < 0.03, "shape kept: {w}x{h}");
+        assert_eq!((r.top + r.bottom) / 2, 280, "centered in the whole area");
+        assert!(r.left >= 0 && r.right <= 1000 && r.top >= 0 && r.bottom <= 560);
     }
 
     #[test]

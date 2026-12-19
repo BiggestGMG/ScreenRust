@@ -25,8 +25,8 @@ const GALLERY_HEADER: Bar = Bar {
 };
 const GALLERY_FOOTER: Bar = Bar {
     left: &[],
-    right: &[(PLAY, 66), (COPY_FILE, 86), (STAR, 64), (DELETE, 70), (VIDEO_FOLDER, 100)],
-    drop: &[VIDEO_FOLDER],
+    right: &[(PLAY, 66), (COPY_FILE, 86), (STAR, 64), (RENAME, 76), (DELETE, 70), (VIDEO_FOLDER, 100)],
+    drop: &[VIDEO_FOLDER, RENAME],
 };
 const FOOTER: Bar = Bar {
     left: &[(AUTOCOPY, 118), (AUTOSAVE, 118)],

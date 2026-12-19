@@ -129,6 +129,27 @@ pub fn stars() -> HashSet<String> {
     lines("stars.txt").into_iter().collect()
 }
 
+/// Games played before, newest first: exe names without ".exe".
+pub fn usual_games() -> Vec<String> {
+    lines("games.txt")
+}
+
+/// Put a game at the front of the usual list, so it is found even in a window.
+pub fn remember_game(name: &str) {
+    let name = name.trim().to_lowercase();
+    if name.is_empty() || usual_games().first().is_some_and(|g| *g == name) {
+        return;
+    }
+    write_lines("games.txt", remembered(usual_games(), &name));
+}
+
+fn remembered(mut all: Vec<String>, name: &str) -> Vec<String> {
+    all.retain(|g| g != name);
+    all.insert(0, name.to_string());
+    all.truncate(20);
+    all
+}
+
 /// Returns whether the clip is starred now.
 pub fn toggle_star(clip: &Path) -> bool {
     let Some(name) = clip.file_name().map(|n| n.to_string_lossy().into_owned()) else { return false };
@@ -234,6 +255,13 @@ mod tests {
         assert_eq!(label(&"x".repeat(60)).len(), 28);
         assert_eq!(split_name("Roblox - Clip_2026"), (Some("Roblox"), "Clip_2026"));
         assert_eq!(split_name("Clip_2026"), (None, "Clip_2026"));
+    }
+
+    #[test]
+    fn a_played_game_moves_to_the_front_of_the_usual_list() {
+        let all = vec!["robloxplayerbeta".to_string(), "minecraft".to_string()];
+        assert_eq!(remembered(all.clone(), "minecraft"), ["minecraft", "robloxplayerbeta"]);
+        assert_eq!(remembered(all, "portal2"), ["portal2", "robloxplayerbeta", "minecraft"]);
     }
 
     #[test]
