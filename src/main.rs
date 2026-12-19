@@ -4,6 +4,7 @@ mod canvas;
 mod doc;
 mod encoder;
 mod gfx;
+mod gif;
 mod gpu;
 mod hotkey;
 mod input;
@@ -138,6 +139,10 @@ const FULLSCREEN: i32 = 230;
 const CODEC: i32 = 231; // + index into video::CODECS
 const QUALITY: i32 = 234; // + index into video::QUALITY_NAMES
 const UPLOAD_SETUP: i32 = 237;
+const MERGE: i32 = 238;
+const SEPARATE_MIC: i32 = 239;
+const GIF: i32 = 241;
+const CAPTION: i32 = 242;
 
 pub struct App {
     pub settings: Settings,
@@ -714,6 +719,7 @@ fn label(id: i32) -> String {
         MIC => "Mic".into(),
         PLAY => if a.video.gallery { "Edit".into() } else { "Watch".into() },
         RENAME => "Rename".into(),
+        MERGE => "Merge".into(),
         GALLERY => "Gallery".into(),
         FILTER => a.video.filter.as_ref().map_or("All games".into(), |f| f.chars().take(12).collect()),
         COPY_FILE => "Copy file".into(),
@@ -727,6 +733,8 @@ fn label(id: i32) -> String {
         DELETE => "Delete".into(),
         VIDEO_FOLDER => "Open folder".into(),
         TRIM_CANCEL => "Back".into(),
+        GIF => "GIF".into(),
+        CAPTION => "Caption".into(),
         TRIM_SAVE => "Save trimmed".into(),
         TRIM_CUT => "Cut out".into(),
         TRIM_UNDO => "Undo cut".into(),
@@ -783,7 +791,7 @@ pub fn redraw_button(id: i32) {
 /// A clip was picked: only the buttons that act on it can look different.
 pub fn selection_changed() {
     update_enabled();
-    [PLAY, COPY_FILE, STAR, RENAME, COMPRESS, UPLOAD, DELETE].into_iter().for_each(redraw_button);
+    [PLAY, COPY_FILE, STAR, RENAME, MERGE, COMPRESS, UPLOAD, DELETE].into_iter().for_each(redraw_button);
 }
 
 pub fn redraw_all() {
@@ -811,10 +819,12 @@ fn update_enabled() {
     ];
     let states = image.map(|id| (id, has)).into_iter().chain([(UNDO, undo), (REDO, redo)]);
     let count = video::selection_count();
-    // Watching and renaming take exactly one file; uploading takes any number.
+    // Watching and renaming take exactly one file; merging two or more; uploading any number.
+    let gallery = app(|a| a.video.gallery);
     let video = [PLAY, RENAME]
         .map(|id| (id, count == 1))
         .into_iter()
+        .chain([(MERGE, count > 1 && !gallery)])
         .chain([COPY_FILE, STAR, COMPRESS, DELETE, UPLOAD].map(|id| (id, count > 0)));
     for (id, on) in states.chain(video) {
         unsafe { EnableWindow(GetDlgItem(main, id), BOOL::from(on)) };
@@ -1038,6 +1048,7 @@ fn more_menu() {
             Entry::Sub("Video codec", video::CODECS.iter().enumerate().map(|(i, c)| (CODEC + i as i32, c.to_string(), i == s.codec)).collect()),
             Entry::Sub("Clip quality", video::QUALITY_NAMES.iter().enumerate().map(|(i, q)| (QUALITY + i as i32, q.to_string(), i == s.quality)).collect()),
             Entry::Item(CLIP_SOUND, "Play a sound when a clip is saved", s.clip_sound),
+            Entry::Item(SEPARATE_MIC, "Keep the microphone as a separate track", s.separate_mic),
             Entry::Item(APP_SOUND, "Only the recorded window's sound", s.app_sound),
             Entry::Item(TALK, "Mic is push-to-talk", s.talk),
             Entry::Item(TALK_SHORTCUT, &talk_shortcut, false),
@@ -1239,6 +1250,7 @@ fn command(id: i32) {
         }
         PLAY_PAUSE => video::play_pause(),
         RENAME => video::rename(),
+        MERGE => video::merge(),
         FULLSCREEN => toggle_fullscreen(),
         TARGET => {
             let windows = video::open_windows();
@@ -1287,6 +1299,8 @@ fn command(id: i32) {
         TRIM_SAVE => video::save_trim(),
         TRIM_CUT => video::cut_out(),
         TRIM_UNDO => video::undo_cut(),
+        GIF => video::export_gif(),
+        CAPTION => video::caption_menu(),
         UPLOAD => {
             let discord = if library::discord_webhook().is_some() {
                 "Discord: send to your server"
@@ -1578,6 +1592,10 @@ fn command(id: i32) {
                 store(|s| s.tray = true);
                 apply_tray();
             }
+        }
+        SEPARATE_MIC => {
+            store(|s| s.separate_mic = !s.separate_mic);
+            video::apply();
         }
         SHOW => show_window(),
         EXIT => {
@@ -1915,7 +1933,7 @@ mod preview {
     fn label_for_preview(id: i32) -> &'static str {
         match id {
                         TAB_SHOTS => "Screenshot", TAB_VIDEO => "Video", REC => "Record", REPLAY => "Replay",
-                        LENGTH => "Clip 30 s", RESOLUTION => "720p", RATE => "30 fps", SOUND => "Sound", MIC => "Mic", PLAY => "Watch", GALLERY => "Gallery", TARGET => "Whole screen", FILTER => "All games", RENAME => "Rename",
+                        LENGTH => "Clip 30 s", RESOLUTION => "720p", RATE => "30 fps", SOUND => "Sound", MIC => "Mic", PLAY => "Watch", GALLERY => "Gallery", TARGET => "Whole screen", FILTER => "All games", RENAME => "Rename", MERGE => "Merge",
                         COPY_FILE => "Copy file", STAR => "Star", COMPRESS => "Compress", UPLOAD => "Upload",
                         DELETE => "Delete", VIDEO_FOLDER => "Open folder",
                         NEW => "New snip", MODE => "Rectangle", DELAY => "No delay", OPEN => "Open",

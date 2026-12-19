@@ -50,6 +50,7 @@ pub struct Config {
     pub app_sound: bool, // only the recorded window's sound
     pub codec: usize,    // index into crate::video::CODECS
     pub quality: usize,  // index into crate::video::QUALITY
+    pub separate_mic: bool, // write the microphone as its own audio track
 }
 
 /// The strings are the game or app name that goes into the file name.
@@ -124,14 +125,14 @@ impl Drop for Recorder {
 /// (about a second) and copying the rest untouched.
 #[allow(clippy::too_many_arguments)]
 fn splice(
-    video: &[Packet], audio: &[Packet], kinds: &(Kind, Option<Kind>), format: Format, t0: i64, end: i64, out: &Path,
-    temp: &Path,
+    video: &[Packet], audio: &[Packet], mic: &[Packet], kinds: &(Kind, Option<Kind>, Option<Kind>), format: Format,
+    t0: i64, end: i64, out: &Path, temp: &Path,
 ) -> Result<()> {
     let empty = windows::core::Error::empty;
     let first = video.first().ok_or_else(empty)?.time;
     let next = video.iter().position(|p| p.key && p.time > t0).ok_or_else(empty)?;
     let head = temp.join("head.mp4");
-    let mut muxer = Muxer::create(&head, &kinds.0.0, None, first)?;
+    let mut muxer = Muxer::create(&head, &kinds.0.0, None, None, first)?;
     for p in &video[..next] {
         muxer.video(p.clone())?;
     }
@@ -168,12 +169,15 @@ fn splice(
         return Err(empty()); // the streams would not play as one
     }
 
-    let mut muxer = Muxer::create(out, &kinds.0.0, kinds.1.as_ref().map(|k| &k.0), t0)?;
+    let mut muxer = Muxer::create(out, &kinds.0.0, kinds.1.as_ref().map(|k| &k.0), kinds.2.as_ref().map(|k| &k.0), t0)?;
     for p in packets.into_iter().chain(video[next..].iter().cloned()) {
         muxer.video(p)?;
     }
     for p in audio.iter().filter(|p| p.time >= t0) {
         muxer.audio(p)?;
+    }
+    for p in mic.iter().filter(|p| p.time >= t0) {
+        muxer.mic(p)?;
     }
     muxer.finish(end)?;
     // Play across the join once before trusting it.
@@ -189,13 +193,13 @@ fn splice(
 /// Write the packets as a clip; for an exact one, trim to the last `exact` seconds.
 #[allow(clippy::too_many_arguments)]
 fn save(
-    video: Vec<Packet>, audio: Vec<Packet>, kinds: (Kind, Option<Kind>), end: i64, out: &Path, exact: Option<f64>,
-    temp: &Path, format: Format,
+    video: Vec<Packet>, audio: Vec<Packet>, mic: Vec<Packet>, kinds: (Kind, Option<Kind>, Option<Kind>), end: i64,
+    out: &Path, exact: Option<f64>, temp: &Path, format: Format,
 ) -> Result<()> {
     if let Some(keep) = exact {
         let t0 = end - (keep * SECOND as f64) as i64;
         if video.first().is_some_and(|p| p.time < t0) {
-            let joined = splice(&video, &audio, &kinds, format, t0, end, out, temp);
+            let joined = splice(&video, &audio, &mic, &kinds, format, t0, end, out, temp);
             if cfg!(test) {
                 println!("exact cut: {}", if joined.is_ok() { "one second re-encoded" } else { "re-encoding it all" });
             }
@@ -207,12 +211,15 @@ fn save(
     }
     let start = video.first().map_or(0, |p| p.time);
     let joined = if exact.is_some() { temp.join(out.file_name().unwrap_or_default()) } else { out.to_path_buf() };
-    let mut muxer = Muxer::create(&joined, &kinds.0.0, kinds.1.as_ref().map(|k| &k.0), start)?;
+    let mut muxer = Muxer::create(&joined, &kinds.0.0, kinds.1.as_ref().map(|k| &k.0), kinds.2.as_ref().map(|k| &k.0), start)?;
     for p in video {
         muxer.video(p)?;
     }
     for p in &audio {
         muxer.audio(p)?;
+    }
+    for p in &mic {
+        muxer.mic(p)?;
     }
     muxer.finish(end)?;
     if let Some(keep) = exact {
@@ -259,6 +266,26 @@ pub fn to_nv12(src: &[u8], (sw, sh): (u32, u32), (dw, dh): (u32, u32), out: &mut
                 chroma[at] = (128 + ((-26 * red - 86 * green + 112 * blue + 128) >> 8)) as u8;
                 chroma[at + 1] = (128 + ((112 * red - 102 * green - 10 * blue + 128) >> 8)) as u8;
             }
+        }
+    }
+}
+
+/// Scale an NV12 picture to BGRA, for the GIF encoder (nearest neighbor).
+pub fn nv12_to_bgra(src: &[u8], (sw, sh): (u32, u32), (dw, dh): (u32, u32), out: &mut Vec<u8>) {
+    let (sw, sh, dw, dh) = (sw as usize, sh as usize, dw as usize, dh as usize);
+    out.clear();
+    out.resize(dw * dh * 4, 255);
+    let (luma, chroma) = src.split_at(sw * sh);
+    for y in 0..dh {
+        let sy = y * sh / dh;
+        for x in 0..dw {
+            let sx = x * sw / dw;
+            let (u, v) = (chroma[sy / 2 * sw + sx / 2 * 2] as i32 - 128, chroma[sy / 2 * sw + sx / 2 * 2 + 1] as i32 - 128);
+            let c = (luma[sy * sw + sx] as i32 - 16).max(0) * 298;
+            let at = (y * dw + x) * 4;
+            out[at] = ((c + 516 * u + 128) >> 8).clamp(0, 255) as u8;
+            out[at + 1] = ((c - 100 * u - 208 * v + 128) >> 8).clamp(0, 255) as u8;
+            out[at + 2] = ((c + 409 * v + 128) >> 8).clamp(0, 255) as u8;
         }
     }
 }
@@ -513,7 +540,9 @@ fn run(
         })
         .collect();
     let with_audio = config.sound || config.mic;
+    let separate = config.separate_mic && config.mic;
     let mut sound = if with_audio { Some(Audio::new()?) } else { None };
+    let mut mic_sound = if separate { Some(Audio::new()?) } else { None };
 
     let keep = config.keep as i64 * SECOND;
     let frame_time = SECOND / fps as i64;
@@ -527,6 +556,7 @@ fn run(
     let mut changed = true;
     let (mut nv12, mut bgra) = (Vec::new(), Vec::new());
     let (mut pictures, mut sounds, mut mixed) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut mic_sounds, mut mic_mixed) = (Vec::new(), Vec::new());
     let (began, mut encoded) = (Instant::now(), 0u64);
     let step = Duration::from_secs_f64(1.0 / fps as f64);
     let mut next = Instant::now();
@@ -642,12 +672,24 @@ fn run(
             if let Some(sound) = &mut sound {
                 let target = frames * RATE as u64 / fps as u64;
                 let n = (target - samples) as usize;
-                let mut queues: Vec<(&mut VecDeque<i16>, u32)> = sources
-                    .iter_mut()
-                    .map(|(s, loopback)| (&mut s.queue, if *loopback { GAME_VOLUME.load(Relaxed) } else { mic_volume() }))
-                    .collect();
-                mix(&mut queues, n, &mut mixed);
+                {
+                    let mut queues: Vec<(&mut VecDeque<i16>, u32)> = sources
+                        .iter_mut()
+                        .filter(|(_, loopback)| !separate || *loopback)
+                        .map(|(s, loopback)| (&mut s.queue, if *loopback { GAME_VOLUME.load(Relaxed) } else { mic_volume() }))
+                        .collect();
+                    mix(&mut queues, n, &mut mixed);
+                }
                 sound.encode(&mixed, samples, &mut sounds)?;
+                if let Some(mic_sound) = &mut mic_sound {
+                    let mut queues: Vec<(&mut VecDeque<i16>, u32)> = sources
+                        .iter_mut()
+                        .filter(|(_, loopback)| !*loopback)
+                        .map(|(s, _)| (&mut s.queue, mic_volume()))
+                        .collect();
+                    mix(&mut queues, n, &mut mic_mixed);
+                    mic_sound.encode(&mic_mixed, samples, &mut mic_sounds)?;
+                }
                 samples = target;
             }
         }
@@ -665,6 +707,12 @@ fn run(
             }
             ring.audio.push_back(p);
         }
+        for p in mic_sounds.drain(..) {
+            if let Some((muxer, _)) = &mut session {
+                muxer.mic(&p)?;
+            }
+            ring.mic.push_back(p);
+        }
         let now = frames as i64 * frame_time;
         ring.trim(now, keep);
 
@@ -674,28 +722,39 @@ fn run(
             let from = ring.video.iter().skip(first).rposition(|p| p.key).map_or(first, |i| i + first);
             let begins = ring.video[from].time;
             let out = folder.join(media::file_name("", "Recording"));
-            let kinds = (video.output_type()?, sound.as_ref().map(Audio::output_type).transpose()?);
-            let mut muxer = Muxer::create(&out, &kinds.0, kinds.1.as_ref(), begins)?;
+            let kinds = (
+                video.output_type()?,
+                sound.as_ref().map(Audio::output_type).transpose()?,
+                mic_sound.as_ref().map(Audio::output_type).transpose()?,
+            );
+            let mut muxer = Muxer::create(&out, &kinds.0, kinds.1.as_ref(), kinds.2.as_ref(), begins)?;
             for p in ring.video.iter().skip(from) {
                 muxer.video(p.clone())?;
             }
             for p in ring.audio.iter().filter(|p| p.time >= begins) {
                 muxer.audio(p)?;
             }
+            for p in ring.mic.iter().filter(|p| p.time >= begins) {
+                muxer.mic(p)?;
+            }
             session = Some((muxer, out));
         }
         if let Some(name) = clip
             && !ring.video.is_empty()
         {
-            let (pictures, audio) = ring.last(now, keep);
-            let kinds = (Kind(video.output_type()?), sound.as_ref().map(Audio::output_type).transpose()?.map(Kind));
+            let (pictures, audio, mic) = ring.last(now, keep);
+            let kinds = (
+                Kind(video.output_type()?),
+                sound.as_ref().map(Audio::output_type).transpose()?.map(Kind),
+                mic_sound.as_ref().map(Audio::output_type).transpose()?.map(Kind),
+            );
             let out = folder.join(media::file_name(&name, "Clip"));
             let exact = config.exact.then_some(config.keep as f64);
             let (temp, report) = (temp.to_path_buf(), report.clone());
             // Off the capture thread, and behind the game in the scheduler's queue.
             saving.push(std::thread::spawn(move || {
                 unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
-                match save(pictures, audio, kinds, now, &out, exact, &temp, format) {
+                match save(pictures, audio, mic, kinds, now, &out, exact, &temp, format) {
                     Ok(()) => report(Event::Saved(out)),
                     Err(e) => report(Event::Failed(format!("Could not save the video: {}", e.message()))),
                 }
@@ -763,6 +822,32 @@ mod tests {
     }
 
     #[test]
+    fn nv12_and_bgra_round_trip_colors() {
+        // Left half red, right half blue.
+        let mut src = vec![0u8; 8 * 4 * 4];
+        for y in 0..4 {
+            for x in 0..8 {
+                let at = (y * 8 + x) * 4;
+                let (b, g, r) = if x < 4 { (0, 0, 255) } else { (255, 0, 0) };
+                src[at..][..4].copy_from_slice(&[b, g, r, 255]);
+            }
+        }
+        let mut nv12 = Vec::new();
+        to_nv12(&src, (8, 4), (8, 4), &mut nv12);
+        let mut back = Vec::new();
+        nv12_to_bgra(&nv12, (8, 4), (8, 4), &mut back);
+        let pixel = |x: usize, y: usize| {
+            let at = (y * 8 + x) * 4;
+            (back[at + 2], back[at]) // (red, blue)
+        };
+        let (red, blue) = pixel(1, 1);
+        assert!(red > 200 && blue < 60, "left is red: {red} {blue}");
+        let (red, blue) = pixel(6, 1);
+        assert!(blue > 200 && red < 60, "right is blue: {red} {blue}");
+        assert_eq!((back.len(), back[3]), (8 * 4 * 4, 255));
+    }
+
+    #[test]
     fn mixing_pads_silence_and_saturates() {
         let mut a: VecDeque<i16> = [30000, -30000].into();
         let mut b: VecDeque<i16> = [30000, 5, 7, 7].into();
@@ -812,7 +897,7 @@ mod live {
         crate::gfx::gdiplus_start();
         let out = PathBuf::from(std::env::var_os("SCREENRUST_TEST_DIR").expect("SCREENRUST_TEST_DIR"));
         let pick = |name: &str, fallback| std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(fallback);
-        let config = Config { resolution: pick("RES", 2), rate: pick("FPS", 2), sound: true, mic: false, keep: 10, exact: std::env::var_os("INSTANT").is_none(), favor_recording: false, monitor: 0, window: pick_window(), app_sound: std::env::var_os("APP").is_some(), codec: pick("CODEC", 0), quality: pick("QUALITY", 0) };
+        let config = Config { resolution: pick("RES", 2), rate: pick("FPS", 2), sound: true, mic: false, keep: 10, exact: std::env::var_os("INSTANT").is_none(), favor_recording: false, monitor: 0, window: pick_window(), app_sound: std::env::var_os("APP").is_some(), codec: pick("CODEC", 0), quality: pick("QUALITY", 0), separate_mic: false };
         let events = Arc::new(Mutex::new(Vec::new()));
         let seen = events.clone();
         let cpu = cpu_seconds();

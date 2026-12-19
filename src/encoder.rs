@@ -407,6 +407,7 @@ pub struct Muxer {
     sink: IMFSinkWriter,
     video: u32,
     audio: Option<u32>,
+    mic: Option<u32>,
     start: i64,
     held: Option<Packet>, // a frame's length is known when the next one arrives
 }
@@ -416,21 +417,25 @@ unsafe impl Send for Muxer {}
 
 impl Muxer {
     /// Times in the file count from `start`.
-    pub fn create(path: &std::path::Path, video: &IMFMediaType, audio: Option<&IMFMediaType>, start: i64) -> Result<Muxer> {
+    pub fn create(
+        path: &std::path::Path, video: &IMFMediaType, audio: Option<&IMFMediaType>, mic: Option<&IMFMediaType>, start: i64,
+    ) -> Result<Muxer> {
         let sink = media::sink(path, false, true)?;
         unsafe {
             let v = sink.AddStream(video)?;
             sink.SetInputMediaType(v, video, None)?;
-            let a = match audio {
+            let add = |kind: Option<&IMFMediaType>| match kind {
                 Some(kind) => {
-                    let index = sink.AddStream(kind)?;
-                    sink.SetInputMediaType(index, kind, None)?;
+                    let index = sink.AddStream(kind).ok()?;
+                    sink.SetInputMediaType(index, kind, None).ok()?;
                     Some(index)
                 }
                 None => None,
             };
+            let a = add(audio);
+            let m = add(mic);
             sink.BeginWriting()?;
-            Ok(Muxer { sink, video: v, audio: a, start, held: None })
+            Ok(Muxer { sink, video: v, audio: a, mic: m, start, held: None })
         }
     }
 
@@ -458,6 +463,11 @@ impl Muxer {
         self.write(stream, p, 1024 * SECOND / RATE as i64)
     }
 
+    pub fn mic(&mut self, p: &Packet) -> Result<()> {
+        let Some(stream) = self.mic else { return Ok(()) };
+        self.write(stream, p, 1024 * SECOND / RATE as i64)
+    }
+
     /// `end` is when the last picture stops showing.
     pub fn finish(mut self, end: i64) -> Result<()> {
         if let Some(last) = self.held.take() {
@@ -472,6 +482,7 @@ impl Muxer {
 pub struct Ring {
     pub video: VecDeque<Packet>,
     pub audio: VecDeque<Packet>,
+    pub mic: VecDeque<Packet>, // the microphone alone, when it is its own track
 }
 
 impl Ring {
@@ -485,8 +496,10 @@ impl Ring {
             self.video.drain(..next);
         }
         let start = self.video.front().map_or(oldest, |p| p.time);
-        while self.audio.front().is_some_and(|p| p.time < start) {
-            self.audio.pop_front();
+        for track in [&mut self.audio, &mut self.mic] {
+            while track.front().is_some_and(|p| p.time < start) {
+                track.pop_front();
+            }
         }
     }
 
@@ -496,17 +509,19 @@ impl Ring {
         self.video.iter().rposition(|p| p.epoch != epoch).map_or(0, |i| i + 1)
     }
 
-    /// The last `keep` of the buffer at its newest size, beginning on a keyframe.
-    pub fn last(&self, now: i64, keep: i64) -> (Vec<Packet>, Vec<Packet>) {
+    /// The last `keep` of the buffer at its newest size, beginning on a keyframe:
+    /// the pictures, the sound, and the microphone when it has its own track.
+    pub fn last(&self, now: i64, keep: i64) -> (Vec<Packet>, Vec<Packet>, Vec<Packet>) {
         let from = self.current();
         let first = self.video.iter().skip(from).rposition(|p| p.key && p.time <= now - keep).map_or(from, |i| i + from);
         let video: Vec<Packet> = self.video.iter().skip(first).skip_while(|p| !p.key).cloned().collect();
         let start = video.first().map_or(now, |p| p.time);
-        (video, self.audio.iter().filter(|p| p.time >= start).cloned().collect())
+        let within = |p: &&Packet| p.time >= start;
+        (video, self.audio.iter().filter(within).cloned().collect(), self.mic.iter().filter(within).cloned().collect())
     }
 
     pub fn bytes(&self) -> usize {
-        self.video.iter().chain(&self.audio).map(|p| p.data.len()).sum()
+        self.video.iter().chain(&self.audio).chain(&self.mic).map(|p| p.data.len()).sum()
     }
 }
 
@@ -520,6 +535,7 @@ mod tests {
         Ring {
             video: (0..60).map(|i| packet(i, i % 10 == 0)).collect(),
             audio: (0..60).map(|i| packet(i, true)).collect(),
+            mic: VecDeque::new(),
         }
     }
 
@@ -531,7 +547,7 @@ mod tests {
             p.epoch = 1;
         }
         assert_eq!(r.current(), 40);
-        let (video, _) = r.last(6 * SECOND, 5 * SECOND);
+        let (video, ..) = r.last(6 * SECOND, 5 * SECOND);
         assert_eq!((video[0].time, video.len()), (4 * SECOND, 20));
     }
 
@@ -541,8 +557,19 @@ mod tests {
         r.trim(6 * SECOND, 3 * SECOND);
         assert_eq!((r.video[0].time, r.audio[0].time, r.video.len()), (3 * SECOND, 3 * SECOND, 30));
         assert_eq!(r.bytes(), 600);
-        let (video, audio) = r.last(6 * SECOND, SECOND * 3 / 2);
+        let (video, audio, _) = r.last(6 * SECOND, SECOND * 3 / 2);
         // 1.5 s back is 4.5 s; the keyframe before it is at 4 s.
         assert_eq!((video[0].time, audio[0].time, video.len()), (4 * SECOND, 4 * SECOND, 20));
+    }
+
+    #[test]
+    fn the_microphone_track_is_kept_in_step() {
+        let mut r = ring();
+        r.mic = r.audio.clone();
+        r.trim(6 * SECOND, 3 * SECOND);
+        assert_eq!((r.mic[0].time, r.mic.len()), (3 * SECOND, 30));
+        assert_eq!(r.bytes(), 900); // pictures, sound and mic
+        let (_, _, mic) = r.last(6 * SECOND, SECOND);
+        assert_eq!((mic[0].time, mic.len()), (5 * SECOND, 10));
     }
 }

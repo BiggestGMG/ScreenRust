@@ -20,6 +20,7 @@ pub const QUALITY: [f64; 3] = [1.0, 1.5, 0.65]; // bitrate for each of QUALITY_N
 const DISCORD_BYTES: u64 = 19_500_000; // the free limit is 20 MB
 const CARD: (i32, i32) = (192, 160); // logical card size
 const THUMB: (i32, i32) = (192, 108);
+const MAX_GIF_FRAMES: usize = 600; // keeps a long range from filling memory
 const RECORD_TIMER: usize = 2;
 pub const PLAY_TIMER: usize = 4;
 
@@ -39,6 +40,14 @@ pub struct Clip {
     pub starred: bool,
 }
 
+/// Words drawn over the picture for part of a clip.
+pub struct Caption {
+    pub text: String,
+    pub from: f64,
+    pub to: f64,
+    pub position: usize, // 0 top, 1 middle, 2 bottom
+}
+
 pub struct Trim {
     pub path: PathBuf,
     pub length: f64,
@@ -50,6 +59,7 @@ pub struct Trim {
     drag: Option<bool>, // Some(true) while dragging the end handle
     size: (u32, u32),   // the video's own shape
     cuts: Vec<(f64, f64)>, // parts to leave out, inside from..to
+    pub captions: Vec<Caption>,
 }
 
 #[derive(Default)]
@@ -104,7 +114,7 @@ fn config(a: &App) -> Config {
     let s = a.settings;
     Config { resolution: s.resolution, rate: s.rate, sound: s.sound, mic: s.mic, keep: CLIP_LENGTHS[s.length],
         monitor: s.monitor, window: target(a), app_sound: s.app_sound, exact: s.exact, favor_recording: s.favor_recording,
-        codec: s.codec, quality: s.quality,
+        codec: s.codec, quality: s.quality, separate_mic: s.separate_mic,
     }
 }
 
@@ -829,7 +839,10 @@ fn enforce_limit() {
 
 // ---------------------------------------------------------------- shrink, trim, upload
 
-fn export(label: &'static str, input: PathBuf, tag: &str, ranges: Vec<(f64, f64)>, target: media::Target) {
+fn export(
+    label: &'static str, input: PathBuf, tag: &str, ranges: Vec<(f64, f64)>, target: media::Target,
+    captions: Vec<(String, f64, f64, usize)>,
+) {
     let mut name = input.file_stem().unwrap_or_default().to_os_string();
     name.push(format!("_{tag}.mp4"));
     let out = input.with_file_name(name);
@@ -844,7 +857,13 @@ fn export(label: &'static str, input: PathBuf, tag: &str, ranges: Vec<(f64, f64)
     background(move || {
         let size = |p: &Path| std::fs::metadata(p).map_or(0, |m| m.len());
         let result = media::startup()
-            .and_then(|()| media::export_ranges(&input, &out, &ranges, target))
+            .and_then(|()| {
+                if captions.is_empty() {
+                    media::export_ranges(&input, &out, &ranges, target)
+                } else {
+                    media::export_captions(&input, &out, &ranges, &captions)
+                }
+            })
             .map_err(|e| e.message())
             .and_then(|()| {
                 let pointless = matches!(target, media::Target::Quality(..) | media::Target::Hevc(_));
@@ -887,7 +906,7 @@ fn next_job() {
         ("small", media::Target::Quality(45, 720)),
         ("hevc", media::Target::Hevc(60)),
     ][level.min(3)];
-    export("Compressing...", path, tag, vec![(0.0, seconds)], target);
+    export("Compressing...", path, tag, vec![(0.0, seconds)], target, Vec::new());
 }
 
 /// Where the video plays: as large as fits above the timeline, in the video's own shape.
@@ -953,7 +972,7 @@ pub fn open_trim() {
     app(|a| {
         a.video.trim = Some(Trim {
             path: path.clone(), length, from: 0.0, to: length,
-            frames: Vec::new(), player: Some(player), at: 0.0, drag: None, size: shape, cuts: Vec::new(),
+            frames: Vec::new(), player: Some(player), at: 0.0, drag: None, size: shape, cuts: Vec::new(), captions: Vec::new(),
         })
     });
     background(move || {
@@ -1080,8 +1099,65 @@ pub fn undo_cut() {
     crate::redraw_all();
 }
 
+/// Add a caption for the kept part, or remove one.
+pub fn caption_menu() {
+    let Some((from, to)) = app(|a| a.video.trim.as_ref().map(|t| (t.from, t.to))) else {
+        return;
+    };
+    let all = app(|a| {
+        a.video
+            .trim
+            .as_ref()
+            .map(|t| t.captions.iter().map(|c| (c.from, c.to, c.text.chars().take(40).collect::<String>())).collect::<Vec<_>>())
+            .unwrap_or_default()
+    });
+    // The menu reads these in place, so they must outlive it.
+    let mut texts = vec![format!("Add a caption for {from:.1} to {to:.1} s...")];
+    for (f, t, text) in &all {
+        texts.push(format!("Remove {f:.1}-{t:.1} s: {text}"));
+    }
+    let entries: Vec<crate::Entry> =
+        texts.iter().enumerate().map(|(i, text)| crate::Entry::Item(i as i32 + 1, text, false)).collect();
+    match crate::menu(Some(crate::CAPTION), &entries) {
+        1 => {
+            let Some(text) = crate::input::ask_text("Caption", "The words to show on the clip.", "") else { return };
+            if text.trim().is_empty() {
+                return;
+            }
+            let places = ["Top", "Middle", "Bottom"].map(str::to_string);
+            let position = crate::choose(crate::CAPTION, &places, 2).unwrap_or(2);
+            app(|a| {
+                if let Some(t) = &mut a.video.trim {
+                    t.captions.push(Caption { text: text.trim().to_string(), from, to, position });
+                }
+            });
+            crate::redraw_all();
+        }
+        n if n >= 2 => {
+            app(|a| {
+                if let Some(t) = &mut a.video.trim {
+                    let i = (n - 2) as usize;
+                    if i < t.captions.len() {
+                        t.captions.remove(i);
+                    }
+                }
+            });
+            crate::redraw_all();
+        }
+        _ => {}
+    }
+}
+
 pub fn save_trim() {
-    let Some((path, ranges)) = app(|a| a.video.trim.as_ref().map(|t| (t.path.clone(), keeps(t.from, t.to, &t.cuts)))) else {
+    let Some((path, ranges, captions)) = app(|a| {
+        a.video.trim.as_ref().map(|t| {
+            (
+                t.path.clone(),
+                keeps(t.from, t.to, &t.cuts),
+                t.captions.iter().map(|c| (c.text.clone(), c.from, c.to, c.position)).collect(),
+            )
+        })
+    }) else {
         return;
     };
     if ranges.is_empty() {
@@ -1089,7 +1165,93 @@ pub fn save_trim() {
         return;
     }
     close_trim();
-    export("Trimming...", path, "trimmed", ranges, media::Target::Same);
+    export("Trimming...", path, "trimmed", ranges, media::Target::Same, captions);
+}
+
+/// Make a GIF of the kept part, with the width and speed picked from menus.
+pub fn export_gif() {
+    let Some((path, from, to)) = app(|a| a.video.trim.as_ref().map(|t| (t.path.clone(), t.from, t.to))) else { return };
+    if to - from < 0.1 {
+        crate::message("The kept part is too short for a GIF.", MB_ICONINFORMATION);
+        return;
+    }
+    let list = |items: &[&str]| items.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    let Some(w) = crate::choose(crate::GIF, &list(&["360 px", "480 px", "720 px", "The clip's own width"]), 1) else { return };
+    let Some(f) = crate::choose(crate::GIF, &list(&["10 pictures a second", "15 pictures a second", "20 pictures a second", "30 pictures a second"]), 1) else { return };
+    let (width, fps) = ([360, 480, 720, 0][w], [10, 15, 20, 30][f]);
+    if ((to - from) * fps as f64) as usize > MAX_GIF_FRAMES {
+        let text = format!("Only the first {} pictures are kept, about {:.0} seconds. Make a shorter GIF?", MAX_GIF_FRAMES, MAX_GIF_FRAMES as f64 / fps as f64);
+        if crate::message(&text, MB_YESNO | MB_ICONQUESTION) != IDYES {
+            return;
+        }
+    }
+    let out = path.with_extension("gif");
+    if out.exists() {
+        let text = format!("{} already exists. Replace it?", out.file_name().unwrap_or_default().to_string_lossy());
+        if crate::message(&text, MB_YESNO | MB_ICONQUESTION) != IDYES {
+            return;
+        }
+    }
+    app(|a| a.video.busy = Some("Making the GIF..."));
+    crate::redraw_all();
+    background(move || Message::Exported(make_gif(&path, from, to, width, fps, &out).map(|()| out)));
+}
+
+fn make_gif(path: &Path, from: f64, to: f64, width: u32, fps: u32, out: &Path) -> Result<(), String> {
+    let fail = |e: windows::core::Error| e.message().to_string();
+    let _ = media::startup();
+    let size = media::size(path).map_err(fail)?;
+    let w = (if width == 0 { size.0 } else { width.min(size.0) }).max(2) & !1;
+    let h = ((size.1 as f64 * w as f64 / size.0 as f64) as u32).max(2) & !1;
+    let step = 1.0 / fps as f64;
+    let (mut next, mut picture) = (from, Vec::new());
+    let mut frames: Vec<Vec<u8>> = Vec::new();
+    media::decode_nv12(path, size.0, size.1, |time, nv12| {
+        let t = time as f64 / 10_000_000.0;
+        if t < from || t > to {
+            return Ok(());
+        }
+        // One picture for each moment of the GIF's clock.
+        while t >= next && next <= to && frames.len() < MAX_GIF_FRAMES {
+            record::nv12_to_bgra(nv12, size, (w, h), &mut picture);
+            frames.push(picture.clone());
+            next += step;
+        }
+        Ok(())
+    })
+    .map_err(fail)?;
+    if frames.is_empty() {
+        return Err("No pictures in that part.".into());
+    }
+    let shown: Vec<&[u8]> = frames.iter().map(|f| f.as_slice()).collect();
+    let bytes = crate::gif::encode(&shown, w, h, (100 / fps).max(1) as u16);
+    if bytes.is_empty() {
+        return Err("The GIF came out empty.".into());
+    }
+    std::fs::write(out, bytes).map_err(|e| e.to_string())
+}
+
+/// Join the selected clips into one file, oldest first, without re-encoding.
+pub fn merge() {
+    if app(|a| a.video.gallery) {
+        return;
+    }
+    let chosen = chosen_all();
+    if chosen.len() < 2 {
+        crate::message("Select at least two clips to merge.", MB_ICONINFORMATION);
+        return;
+    }
+    // The list is newest first; a joined clip reads in the order it was played.
+    let mut files: Vec<PathBuf> = chosen.into_iter().map(|c| c.0).collect();
+    files.reverse();
+    let game = files[0]
+        .file_stem()
+        .map(|s| library::split_name(&s.to_string_lossy()).0.unwrap_or("").to_string())
+        .unwrap_or_default();
+    let out = library::videos().join(media::file_name(&game, "Merged"));
+    app(|a| a.video.busy = Some("Merging..."));
+    crate::redraw_all();
+    background(move || Message::Exported(media::merge(&files, &out).map(|()| out)));
 }
 
 /// `host` 0 is Catbox (kept), 1 is Litterbox (3 days), 2 is Pixeldrain, 3 is Discord.
@@ -1354,6 +1516,11 @@ fn draw_trim(a: &App, t: &Trim, dc: HDC, area: RECT) {
     }
     let head = x(t.at.clamp(0.0, t.length));
     ui::fill(dc, &RECT { left: head - 1, right: head + 1, top: strip.top - px(4), bottom: strip.bottom + px(4) }, ui::TEXT);
+    // Captions sit just under the timeline, so their ranges are visible.
+    for c in &t.captions {
+        let r = RECT { left: x(c.from), right: x(c.to), top: strip.bottom + px(4), bottom: strip.bottom + px(8) };
+        ui::fill(dc, &r, ui::TEXT);
+    }
     let kept: f64 = keeps(t.from, t.to, &t.cuts).iter().map(|r| r.1 - r.0).sum();
     let text = match t.cuts.len() {
         0 => format!("Keep {} to {}  ({:.1} s of {:.1} s)", clock(t.from), clock(t.to), kept, t.length),
@@ -1665,6 +1832,29 @@ mod tests {
             Some("https://cdn.discordapp.com/x.mp4".into())
         );
         assert_eq!(json_value("nope", "id"), None);
+    }
+
+    #[test]
+    fn a_clip_becomes_a_gif() {
+        use super::make_gif;
+        let _ = crate::media::startup();
+        let f = crate::media::Format { width: 320, height: 192, fps: 30, bitrate: 1_000_000 };
+        let dir = std::env::temp_dir();
+        let id = std::process::id();
+        let clip = dir.join(format!("screenrust-gif-in-{id}.mp4"));
+        let out = dir.join(format!("screenrust-gif-out-{id}.gif"));
+        let writer = crate::media::Writer::create(&clip, f, false, false).unwrap();
+        let grey = vec![150u8; 320 * 192 * 3 / 2];
+        for i in 0..30 {
+            writer.video(&grey, i).unwrap();
+        }
+        writer.finish().unwrap();
+        make_gif(&clip, 0.0, 0.8, 160, 10, &out).unwrap();
+        let bytes = std::fs::read(&out).unwrap();
+        std::fs::remove_file(&clip).unwrap();
+        std::fs::remove_file(&out).unwrap();
+        assert_eq!(&bytes[..6], b"GIF89a");
+        assert!(bytes.len() > 100);
     }
 
     #[test]

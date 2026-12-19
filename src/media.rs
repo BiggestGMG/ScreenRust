@@ -1,11 +1,11 @@
 //! MP4 files through Windows Media Foundation: encode, stitch, trim, shrink, thumbnails.
-use crate::{gfx::Bitmap, record::RATE};
-use std::path::Path;
+use crate::{gfx::Bitmap, gfx::wide, record::{RATE, nv12_to_bgra, to_nv12}};
+use std::path::{Path, PathBuf};
 use windows::{
     Win32::Media::MediaFoundation::*,
     core::{GUID, HSTRING, PROPVARIANT, Result},
 };
-use windows_sys::Win32::{Graphics::Gdi::*, System::SystemInformation::GetLocalTime};
+use windows_sys::Win32::{Foundation::RECT, Graphics::Gdi::*, System::SystemInformation::GetLocalTime};
 
 /// Media Foundation counts time in 100 ns units.
 const SECOND: i64 = 10_000_000;
@@ -171,7 +171,6 @@ impl Writer {
     pub fn create(path: &Path, f: Format, with_audio: bool, hardware: bool) -> Result<Writer> {
         Self::open(path, f, with_audio, hardware, true, &MFVideoFormat_H264, None)
     }
-
     /// `quality` switches the encoder from a fixed bit rate to constant quality.
     fn open(
         path: &Path, f: Format, with_audio: bool, hardware: bool, live: bool, codec: &GUID, quality: Option<u32>,
@@ -214,14 +213,12 @@ impl Writer {
         }
     }
 
-    #[cfg(test)]
     pub fn video(&self, nv12: &[u8], frame: u64) -> Result<()> {
         let length = SECOND / self.fps as i64;
         unsafe { self.sink.WriteSample(self.video, &sample(nv12, frame as i64 * length, length)?) }
     }
 
     /// `first` is the index of the first stereo sample.
-    #[cfg(test)]
     pub fn audio(&self, pcm: &[i16], first: u64) -> Result<()> {
         let Some(stream) = self.audio else { return Ok(()) };
         let bytes: Vec<u8> = pcm.iter().flat_map(|s| s.to_le_bytes()).collect();
@@ -330,6 +327,193 @@ fn seek(reader: &IMFSourceReader, seconds: f64) -> Result<()> {
 pub fn bitrate_for(bytes: u64, seconds: f64) -> u32 {
     let total = bytes as f64 * 8.0 * 0.92 / seconds.max(0.1); // leave room for the container
     (total - AUDIO_BYTES as f64 * 8.0).clamp(150_000.0, 8_000_000.0) as u32
+}
+
+/// Which reader stream carries `major`, if the file has one.
+fn first_stream(source: &IMFSourceReader, major: &GUID) -> Option<u32> {
+    for i in 0.. {
+        let kind = unsafe { source.GetNativeMediaType(i, 0) }.ok()?;
+        if unsafe { kind.GetGUID(&MF_MT_MAJOR_TYPE) }.is_ok_and(|g| g == *major) {
+            return Some(i);
+        }
+    }
+    None
+}
+
+/// Join whole files into one, without re-encoding, so nothing is lost.
+/// Every file must share the first one's picture and sound types.
+pub fn merge(inputs: &[PathBuf], out: &Path) -> std::result::Result<(), String> {
+    let fail = |e: windows::core::Error| e.message().to_string();
+    if inputs.len() < 2 {
+        return Err("Select at least two clips.".into());
+    }
+    let first = reader(&inputs[0], false).map_err(fail)?;
+    let video_type = unsafe { first.GetNativeMediaType(VIDEO, 0) }.map_err(fail)?;
+    let audio_type = unsafe { first.GetNativeMediaType(AUDIO, 0) }.ok();
+    let video_at = first_stream(&first, &MFMediaType_Video).unwrap_or(VIDEO);
+    let audio_at = first_stream(&first, &MFMediaType_Audio);
+    let shape = |t: &IMFMediaType| unsafe { (t.GetGUID(&MF_MT_SUBTYPE).ok(), t.GetUINT64(&MF_MT_FRAME_SIZE).ok()) };
+    let wanted = shape(&video_type);
+    for path in &inputs[1..] {
+        let other = reader(path, false).map_err(fail)?;
+        let kind = unsafe { other.GetNativeMediaType(VIDEO, 0) }.map_err(fail)?;
+        if shape(&kind) != wanted || first_stream(&other, &MFMediaType_Audio).is_some() != audio_type.is_some() {
+            return Err("Clips must share the same codec, size and sound to merge.".into());
+        }
+    }
+    unsafe {
+        let sink = sink(out, false, false).map_err(fail)?;
+        let v = sink.AddStream(&video_type).map_err(fail)?;
+        sink.SetInputMediaType(v, &video_type, None).map_err(fail)?;
+        let a = match &audio_type {
+            Some(kind) => {
+                let index = sink.AddStream(kind).map_err(fail)?;
+                sink.SetInputMediaType(index, kind, None).map_err(fail)?;
+                Some(index)
+            }
+            None => None,
+        };
+        sink.BeginWriting().map_err(fail)?;
+        let mut offset = 0i64; // where this file starts in the joined one
+        for path in inputs {
+            let source = reader(path, false).map_err(fail)?;
+            let length = source
+                .GetPresentationAttribute(MF_SOURCE_READER_MEDIASOURCE.0 as u32, &MF_PD_DURATION)
+                .ok()
+                .and_then(|value| i64::try_from(&value).ok())
+                .unwrap_or(0);
+            loop {
+                let r = read(&source, ANY).map_err(fail)?;
+                if let Some(sample) = r.sample {
+                    sample.SetSampleTime(r.time + offset).map_err(fail)?;
+                    if r.stream == video_at {
+                        sink.WriteSample(v, &sample).map_err(fail)?;
+                    } else if Some(r.stream) == audio_at
+                        && let Some(index) = a
+                    {
+                        sink.WriteSample(index, &sample).map_err(fail)?;
+                    }
+                }
+                if r.flags & END != 0 {
+                    break;
+                }
+            }
+            offset += length;
+        }
+        sink.Finalize().map_err(fail)?;
+    }
+    Ok(())
+}
+
+/// Draw one caption line over a BGRA picture, with a dark band behind it.
+/// `place` is 0 at the top, 1 in the middle, 2 at the bottom.
+fn draw_caption(bgra: &mut [u8], width: u32, height: u32, text: &str, place: usize) {
+    use windows_sys::Win32::Graphics::Gdi::*;
+    let bmp = Bitmap::new(width as i32, height as i32);
+    let mut info: BITMAPINFO = unsafe { std::mem::zeroed() };
+    info.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
+    info.bmiHeader.biWidth = width as i32;
+    info.bmiHeader.biHeight = -(height as i32); // top row first
+    info.bmiHeader.biPlanes = 1;
+    info.bmiHeader.biBitCount = 32;
+    bmp.draw(|dc| unsafe {
+        SetDIBits(dc, bmp.h, 0, height, bgra.as_ptr().cast(), &info, DIB_RGB_COLORS);
+        let tall = (height / 14).clamp(12, 64) as i32;
+        let font = CreateFontW(
+            tall, 0, 0, 0, FW_BOLD as i32, 0, 0, 0, DEFAULT_CHARSET as u32, OUT_DEFAULT_PRECIS as u32,
+            CLIP_DEFAULT_PRECIS as u32, ANTIALIASED_QUALITY as u32, DEFAULT_PITCH as u32, wide("Segoe UI").as_ptr(),
+        );
+        let old = SelectObject(dc, font);
+        SetBkMode(dc, TRANSPARENT as i32);
+        SetTextColor(dc, 0xFFFFFF);
+        let band = tall + tall / 2;
+        let top = match place {
+            0 => height as i32 / 20,
+            2 => height as i32 - band - height as i32 / 20,
+            _ => (height as i32 - band) / 2,
+        };
+        let mut r = RECT { left: 0, top, right: width as i32, bottom: top + band };
+        let brush = CreateSolidBrush(0x101010);
+        FillRect(dc, &r, brush);
+        DeleteObject(brush);
+        let text = wide(text);
+        DrawTextW(dc, text.as_ptr(), -1, &mut r, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+        SelectObject(dc, old);
+        DeleteObject(font);
+        GetDIBits(dc, bmp.h, 0, height, bgra.as_mut_ptr().cast(), &mut info, DIB_RGB_COLORS);
+    });
+}
+
+/// Re-encode the `ranges` of `input` into `out`, drawing captions on the picture.
+/// A caption is (text, from, to, place), in input seconds, with place 0 top / 1 middle / 2 bottom.
+pub fn export_captions(
+    input: &Path, out: &Path, ranges: &[(f64, f64)], captions: &[(String, f64, f64, usize)],
+) -> Result<()> {
+    let (width, height, fps) = unsafe {
+        let source = reader(input, false)?;
+        let native = source.GetNativeMediaType(VIDEO, 0)?;
+        let size = native.GetUINT64(&MF_MT_FRAME_SIZE)?;
+        let rate = native.GetUINT64(&MF_MT_FRAME_RATE)?;
+        ((size >> 32) as u32, size as u32, (((rate >> 32) as f64 / (rate as u32).max(1) as f64).round() as u32).clamp(1, 60))
+    };
+    let kept = |t: f64| ranges.iter().any(|(a, b)| t >= *a && t < *b);
+    // Sound first: its length decides whether the file gets an audio stream at all.
+    let with_audio = unsafe {
+        match (reader(input, false), audio_type(&MFAudioFormat_PCM)) {
+            (Ok(source), Ok(pcm)) => {
+                pcm.SetUINT32(&MF_MT_AUDIO_BLOCK_ALIGNMENT, 4).is_ok() && source.SetCurrentMediaType(AUDIO, None, &pcm).is_ok()
+            }
+            _ => false,
+        }
+    };
+    let format = Format { width, height, fps, bitrate: 4_000_000 };
+    let writer = Writer::open(out, format, with_audio, true, true, &MFVideoFormat_H264, None)?;
+    let (mut bgra, mut nv12) = (Vec::new(), Vec::new());
+    let mut frame = 0u64;
+    decode_nv12(input, width, height, |time, picture| {
+        let t = time as f64 / SECOND as f64;
+        if !kept(t) {
+            return Ok(());
+        }
+        nv12_to_bgra(picture, (width, height), (width, height), &mut bgra);
+        for (text, from, to, place) in captions {
+            if *from <= t && t < *to {
+                draw_caption(&mut bgra, width, height, text, *place);
+            }
+        }
+        to_nv12(&bgra, (width, height), (width, height), &mut nv12);
+        writer.video(&nv12, frame)?;
+        frame += 1;
+        Ok(())
+    })?;
+    if with_audio {
+        let source = reader(input, false)?;
+        let pcm = audio_type(&MFAudioFormat_PCM)?;
+        unsafe {
+            pcm.SetUINT32(&MF_MT_AUDIO_BLOCK_ALIGNMENT, 4)?;
+            source.SetCurrentMediaType(AUDIO, None, &pcm)?;
+        }
+        let mut first = 0u64;
+        loop {
+            let r = read(&source, AUDIO)?;
+            if let Some(sample) = r.sample {
+                let t = r.time as f64 / SECOND as f64;
+                if kept(t) {
+                    let buffer = unsafe { sample.ConvertToContiguousBuffer()? };
+                    let (mut data, mut len) = (std::ptr::null_mut(), 0);
+                    unsafe { buffer.Lock(&mut data, None, Some(&mut len))? };
+                    let sound = unsafe { std::slice::from_raw_parts(data.cast::<i16>(), len as usize / 2) };
+                    writer.audio(sound, first)?;
+                    first += sound.len() as u64 / 2;
+                    unsafe { buffer.Unlock()? };
+                }
+            }
+            if r.flags & END != 0 {
+                break;
+            }
+        }
+    }
+    writer.finish()
 }
 
 /// Re-encode `from..to` seconds of a clip.
@@ -554,6 +738,57 @@ mod decode_tests {
         std::fs::remove_file(a).unwrap();
         std::fs::remove_file(b).unwrap();
         assert!((length - 2.5).abs() < 0.2, "joined clip is {length} s");
+    }
+
+    #[test]
+    fn merging_keeps_both_clips_whole() {
+        startup().unwrap();
+        let f = Format { width: 320, height: 192, fps: 30, bitrate: 1_000_000 };
+        let id = std::process::id();
+        let dir = std::env::temp_dir();
+        let (a, b, out) = (
+            dir.join(format!("screenrust-merge-a-{id}.mp4")),
+            dir.join(format!("screenrust-merge-b-{id}.mp4")),
+            dir.join(format!("screenrust-merge-out-{id}.mp4")),
+        );
+        for (path, shade) in [(&a, 60u8), (&b, 200)] {
+            let writer = Writer::create(path, f, false, false).unwrap();
+            let grey = vec![shade; 320 * 192 * 3 / 2];
+            for i in 0..30 {
+                writer.video(&grey, i).unwrap(); // one second
+            }
+            writer.finish().unwrap();
+        }
+        merge(&[a.clone(), b.clone()], &out).unwrap();
+        let length = duration(&out).unwrap();
+        for p in [a, b, out] {
+            std::fs::remove_file(p).unwrap();
+        }
+        assert!((length - 2.0).abs() < 0.2, "merged clip is {length} s");
+    }
+
+    #[test]
+    fn captioned_clips_keep_their_length() {
+        startup().unwrap();
+        let f = Format { width: 320, height: 192, fps: 30, bitrate: 1_000_000 };
+        let id = std::process::id();
+        let dir = std::env::temp_dir();
+        let (a, b) = (
+            dir.join(format!("screenrust-caption-in-{id}.mp4")),
+            dir.join(format!("screenrust-caption-out-{id}.mp4")),
+        );
+        let writer = Writer::create(&a, f, false, false).unwrap();
+        let grey = vec![150u8; 320 * 192 * 3 / 2];
+        for i in 0..30 {
+            writer.video(&grey, i).unwrap();
+        }
+        writer.finish().unwrap();
+        let captions = [("Nice shot".to_string(), 0.2, 0.6, 2)];
+        export_captions(&a, &b, &[(0.0, 1.0)], &captions).unwrap();
+        let length = duration(&b).unwrap();
+        std::fs::remove_file(a).unwrap();
+        std::fs::remove_file(b).unwrap();
+        assert!((length - 1.0).abs() < 0.2, "captioned clip is {length} s");
     }
 
     #[test]

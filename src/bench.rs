@@ -109,6 +109,7 @@ fn game_frame_rate_with_and_without_recording() {
         app_sound: false, exact: true, favor_recording: std::env::var_os("FAVOR").is_some(),
         codec: std::env::var("CODEC").ok().and_then(|v| v.parse().ok()).unwrap_or(0),
         quality: std::env::var("QUALITY").ok().and_then(|v| v.parse().ok()).unwrap_or(0),
+        separate_mic: false,
     };
     game.run(2); // warm up
     // Short alternating rounds, and the middle result: other programs and the card's
