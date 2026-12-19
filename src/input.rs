@@ -22,6 +22,7 @@ struct Ask {
     text: Vec<u16>,
     ok: bool,
     font: HFONT,
+    brush: HBRUSH, // the dark background, reused by every control
 }
 
 fn px(v: i32) -> i32 {
@@ -44,6 +45,7 @@ unsafe extern "system" fn ask_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, ask as *mut Ask as isize);
                 let font = crate::ui::font(app(|a| a.scale), false);
                 ask.font = font;
+                ask.brush = CreateSolidBrush(crate::ui::bgr(crate::ui::BAR));
                 let child = |class: &str, text: &str, id: usize, style: i32, r: RECT| {
                     let h = CreateWindowExW(
                         0, wide(class).as_ptr(), wide(text).as_ptr(),
@@ -59,8 +61,8 @@ unsafe extern "system" fn ask_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 let text: Vec<u16> = ask.text.iter().copied().chain([0]).collect();
                 SetWindowTextW(edit, text.as_ptr());
                 SendMessageW(edit, EM_SETSEL, 0, -1);
-                child("BUTTON", "OK", OK, BS_DEFPUSHBUTTON, RECT { left: px(300), top: px(82), right: px(372), bottom: px(108) });
-                child("BUTTON", "Cancel", CANCEL, BS_PUSHBUTTON, RECT { left: px(380), top: px(82), right: px(464), bottom: px(108) });
+                child("BUTTON", "OK", OK, BS_DEFPUSHBUTTON, RECT { left: px(292), top: px(78), right: px(372), bottom: px(110) });
+                child("BUTTON", "Cancel", CANCEL, BS_PUSHBUTTON, RECT { left: px(380), top: px(78), right: px(464), bottom: px(110) });
                 SetFocus(edit);
                 0
             }
@@ -84,6 +86,19 @@ unsafe extern "system" fn ask_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 }
                 0
             }
+            WM_ERASEBKGND => {
+                let ask = &*(GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Ask);
+                let mut r: RECT = zeroed();
+                GetClientRect(hwnd, &mut r);
+                FillRect(wp as HDC, &r, ask.brush);
+                1
+            }
+            WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT | WM_CTLCOLORBTN => {
+                let ask = &*(GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Ask);
+                SetTextColor(wp as HDC, crate::ui::bgr(crate::ui::TEXT));
+                SetBkColor(wp as HDC, crate::ui::bgr(crate::ui::BAR));
+                ask.brush as LRESULT
+            }
             WM_CLOSE => {
                 DestroyWindow(hwnd);
                 0
@@ -104,7 +119,6 @@ pub fn ask_text(title: &str, prompt: &str, current: &str) -> Option<String> {
             made.lpfnWndProc = Some(ask_proc);
             made.hInstance = instance;
             made.hCursor = LoadCursorW(null_mut(), IDC_ARROW);
-            made.hbrBackground = (COLOR_WINDOW + 1) as HBRUSH;
             made.lpszClassName = class.as_ptr();
             RegisterClassW(&made);
         }
@@ -112,7 +126,7 @@ pub fn ask_text(title: &str, prompt: &str, current: &str) -> Option<String> {
         let mut at: RECT = zeroed();
         GetWindowRect(owner, &mut at);
         let r = centered(at, px(480), px(130));
-        let mut ask = Box::new(Ask { text: current.encode_utf16().collect(), ok: false, font: null_mut() });
+        let mut ask = Box::new(Ask { text: current.encode_utf16().collect(), ok: false, font: null_mut(), brush: null_mut() });
         let hwnd = CreateWindowExW(
             WS_EX_DLGMODALFRAME, class.as_ptr(), wide(title).as_ptr(), WS_POPUP | WS_CAPTION | WS_SYSMENU,
             r.left, r.top, r.right - r.left, r.bottom - r.top, owner, null_mut(), instance,
@@ -141,8 +155,12 @@ pub fn ask_text(title: &str, prompt: &str, current: &str) -> Option<String> {
         }
         EnableWindow(owner, 1);
         SetForegroundWindow(owner);
+        SetFocus(owner); // back where it was opened from
         if !ask.font.is_null() {
             DeleteObject(ask.font as HGDIOBJ);
+        }
+        if !ask.brush.is_null() {
+            DeleteObject(ask.brush as HGDIOBJ);
         }
         ask.ok.then(|| String::from_utf16_lossy(&ask.text))
     }

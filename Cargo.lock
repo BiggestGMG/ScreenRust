@@ -22,7 +22,7 @@ dependencies = [
 
 [[package]]
 name = "screenrust"
-version = "15.2.1"
+version = "15.2.2"
 dependencies = [
  "windows",
  "windows-core",
