@@ -107,6 +107,8 @@ fn game_frame_rate_with_and_without_recording() {
     let config = Config {
         resolution: pick("RES"), rate: pick("FPS"), sound: true, mic: false, keep: 15, monitor: 0, window: 0,
         app_sound: false, exact: true, favor_recording: std::env::var_os("FAVOR").is_some(),
+        codec: std::env::var("CODEC").ok().and_then(|v| v.parse().ok()).unwrap_or(0),
+        quality: std::env::var("QUALITY").ok().and_then(|v| v.parse().ok()).unwrap_or(0),
     };
     game.run(2); // warm up
     // Short alternating rounds, and the middle result: other programs and the card's

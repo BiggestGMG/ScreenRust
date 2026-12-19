@@ -150,6 +150,32 @@ fn remembered(mut all: Vec<String>, name: &str) -> Vec<String> {
     all
 }
 
+/// The folder ScreenRust keeps its own files in.
+pub fn data_dir() -> PathBuf {
+    data()
+}
+
+/// The file where upload services are set up. Made on first use, with a hint inside.
+pub fn upload_settings() -> PathBuf {
+    let path = data().join("upload.txt");
+    if !path.exists() {
+        let _ = std::fs::create_dir_all(data());
+        let hint = "# Paste your Discord webhook URL after discord= and save.\n# Discord: Server Settings > Integrations > Webhooks.\ndiscord=\n";
+        let _ = std::fs::write(&path, hint);
+    }
+    path
+}
+
+/// The Discord webhook, if one has been set.
+pub fn discord_webhook() -> Option<String> {
+    lines("upload.txt")
+        .iter()
+        .find_map(|l| l.strip_prefix("discord="))
+        .map(str::trim)
+        .filter(|url| url.starts_with("https://"))
+        .map(str::to_string)
+}
+
 /// Returns whether the clip is starred now.
 pub fn toggle_star(clip: &Path) -> bool {
     let Some(name) = clip.file_name().map(|n| n.to_string_lossy().into_owned()) else { return false };

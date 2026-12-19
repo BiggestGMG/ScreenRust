@@ -50,6 +50,8 @@ pub struct Settings {
     pub mic: bool,
     pub clip_key: hotkey::Combo,
     pub record_key: hotkey::Combo,
+    pub codec: usize,   // index into video::CODECS
+    pub quality: usize, // index into video::QUALITY
 }
 
 impl Settings {
@@ -65,6 +67,7 @@ impl Settings {
             exact: true, interface: 100, window: [0; 4], maximized: false, favor_recording: false, badge: true, sound: true, mic: false,
             clip_key: [0x77, 0, 0, 0, 0, 0],      // F8
             record_key: [0x11, 0x77, 0, 0, 0, 0], // Ctrl+F8
+            codec: 0, quality: 0,
         };
         for (k, v) in text.lines().filter_map(|l| l.split_once('=')) {
             let n: usize = v.trim().parse().unwrap_or(0);
@@ -105,6 +108,8 @@ impl Settings {
                 }
                 "sound" => s.sound = n != 0,
                 "mic" => s.mic = n != 0,
+                "codec" if n < crate::video::CODECS.len() => s.codec = n,
+                "quality" if n < crate::video::QUALITY.len() => s.quality = n,
                 "mode" if n <= FULL_MODE => s.mode = n,
                 "delay" if DELAYS.contains(&n) => s.delay = n,
                 "copy" => s.copy = n != 0,
@@ -123,9 +128,9 @@ impl Settings {
     pub fn text(&self) -> String {
         let list = |c: hotkey::Combo| c.iter().filter(|&&k| k != 0).map(u8::to_string).collect::<Vec<_>>().join(",");
         format!(
-            "video={}\nreplay={}\nlength={}\nresolution={}\nrate={}\nsound={}\nmic={}\nclip_key={}\nrecord_key={}\n",
+            "video={}\nreplay={}\nlength={}\nresolution={}\nrate={}\nsound={}\nmic={}\nclip_key={}\nrecord_key={}\ncodec={}\nquality={}\n",
             self.video as u8, self.replay as u8, self.length, self.resolution, self.rate, self.sound as u8, self.mic as u8,
-            list(self.clip_key), list(self.record_key)
+            list(self.clip_key), list(self.record_key), self.codec, self.quality
         ) + &format!(
             "favor_recording={}\nbadge={}\n",
             self.favor_recording as u8, self.badge as u8
@@ -214,6 +219,7 @@ mod tests {
             talk_key: [0x42, 0, 0, 0, 0, 0], mute_key: [0x7A, 0, 0, 0, 0, 0], game_volume: 50, mic_volume: 200,
             exact: false, interface: 150, window: [-8, 40, 900, 600], maximized: true, favor_recording: true, badge: false, sound: false, mic: true,
             clip_key: [0x78, 0, 0, 0, 0, 0], record_key: [0x10, 0x78, 0, 0, 0, 0],
+            codec: 1, quality: 2,
         };
         assert_eq!(Settings::parse(&s.text()), s);
         assert_eq!(Settings::parse("mode=99\ndelay=7\noutline_color=50\njunk"), Settings::parse(""));

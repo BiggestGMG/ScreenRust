@@ -134,6 +134,9 @@ const EXACT: i32 = 227;
 const FAVOR: i32 = 228;
 const BADGE: i32 = 229;
 const FULLSCREEN: i32 = 230;
+const CODEC: i32 = 231; // + index into video::CODECS
+const QUALITY: i32 = 234; // + index into video::QUALITY_NAMES
+const UPLOAD_SETUP: i32 = 237;
 
 pub struct App {
     pub settings: Settings,
@@ -698,8 +701,14 @@ fn label(id: i32) -> String {
             s if s < 60 => format!("Clip {s} s"),
             s => format!("Clip {} min", s / 60),
         },
-        RESOLUTION => format!("{}p", record::RESOLUTIONS[a.settings.resolution]),
-        RATE => format!("{} fps", record::RATES[a.settings.rate]),
+        RESOLUTION => match record::RESOLUTIONS.get(a.settings.resolution) {
+            Some(h) => format!("{h}p"),
+            None => "Screen".into(),
+        },
+        RATE => match record::RATES.get(a.settings.rate) {
+            Some(f) => format!("{f} fps"),
+            None => "Screen Hz".into(),
+        },
         SOUND => "Sound".into(),
         MIC => "Mic".into(),
         PLAY => if a.video.gallery { "Edit".into() } else { "Watch".into() },
@@ -801,11 +810,11 @@ fn update_enabled() {
     ];
     let states = image.map(|id| (id, has)).into_iter().chain([(UNDO, undo), (REDO, redo)]);
     let count = video::selection_count();
-    // Watching, renaming and uploading take exactly one file.
-    let video = [PLAY, RENAME, UPLOAD]
+    // Watching and renaming take exactly one file; uploading takes any number.
+    let video = [PLAY, RENAME]
         .map(|id| (id, count == 1))
         .into_iter()
-        .chain([COPY_FILE, STAR, COMPRESS, DELETE].map(|id| (id, count > 0)));
+        .chain([COPY_FILE, STAR, COMPRESS, DELETE, UPLOAD].map(|id| (id, count > 0)));
     for (id, on) in states.chain(video) {
         unsafe { EnableWindow(GetDlgItem(main, id), BOOL::from(on)) };
     }
@@ -1006,6 +1015,7 @@ fn more_menu() {
         Entry::Item(SHOTS_DIR, "Change screenshots folder...", false),
         Entry::Item(VIDEOS_DIR, "Change videos folder...", false),
         Entry::Item(BACKUP_DIR, "Back up starred clips to...", false),
+        Entry::Item(UPLOAD_SETUP, "Upload services (Discord webhook)...", false),
         Entry::Item(SHORTCUT, &shortcut, false),
         Entry::Item(CLIP_SHORTCUT, &clip_shortcut, false),
         Entry::Item(RECORD_SHORTCUT, &record_shortcut, false),
@@ -1024,6 +1034,8 @@ fn more_menu() {
     if s.video {
         entries.extend([
             Entry::Line,
+            Entry::Sub("Video codec", video::CODECS.iter().enumerate().map(|(i, c)| (CODEC + i as i32, c.to_string(), i == s.codec)).collect()),
+            Entry::Sub("Clip quality", video::QUALITY_NAMES.iter().enumerate().map(|(i, q)| (QUALITY + i as i32, q.to_string(), i == s.quality)).collect()),
             Entry::Item(CLIP_SOUND, "Play a sound when a clip is saved", s.clip_sound),
             Entry::Item(APP_SOUND, "Only the recorded window's sound", s.app_sound),
             Entry::Item(TALK, "Mic is push-to-talk", s.talk),
@@ -1172,33 +1184,49 @@ fn command(id: i32) {
             let fits: Vec<usize> = (0..record::RESOLUTIONS.len())
                 .filter(|&i| screen.as_ref().is_none_or(|m| record::RESOLUTIONS[i] <= m.height))
                 .collect();
-            let items: Vec<String> = fits
+            let mut items: Vec<String> = fits
                 .iter()
                 .map(|&i| match record::RESOLUTIONS[i] {
                     h if h > 1080 => format!("{h}p (untested)"),
                     h => format!("{h}p"),
                 })
                 .collect();
-            let current = fits.iter().position(|&i| i == app(|a| a.settings.resolution)).unwrap_or(fits.len().saturating_sub(1));
+            items.push(match &screen {
+                Some(m) => format!("Screen (native) {}p", m.height),
+                None => "Screen (native)".into(),
+            });
+            let stored = app(|a| a.settings.resolution);
+            let current = if stored >= record::RESOLUTIONS.len() {
+                items.len() - 1
+            } else {
+                fits.iter().position(|&i| i == stored).unwrap_or(fits.len().saturating_sub(1))
+            };
             if let Some(i) = choose(RESOLUTION, &items, current) {
-                store(|s| s.resolution = fits[i]);
+                store(|s| s.resolution = fits.get(i).copied().unwrap_or(record::RESOLUTIONS.len()));
                 video::apply();
                 redraw_button(RESOLUTION);
             }
         }
         RATE => {
-            let hz = chosen_monitor().map_or(240, |m| m.hz.max(60) + 1);
+            let screen = chosen_monitor();
+            let hz = screen.as_ref().map_or(240, |m| m.hz.max(60) + 1);
             let fits: Vec<usize> = (0..record::RATES.len()).filter(|&i| record::RATES[i] <= hz).collect();
-            let items: Vec<String> = fits
+            let mut items: Vec<String> = fits
                 .iter()
                 .map(|&i| match record::RATES[i] {
                     f if f > 60 => format!("{f} fps (untested)"),
                     f => format!("{f} fps"),
                 })
                 .collect();
-            let current = fits.iter().position(|&i| i == app(|a| a.settings.rate)).unwrap_or(fits.len().saturating_sub(1));
+            items.push(format!("Screen refresh ({} fps)", screen.as_ref().map_or(60, |m| m.hz.max(15))));
+            let stored = app(|a| a.settings.rate);
+            let current = if stored >= record::RATES.len() {
+                items.len() - 1
+            } else {
+                fits.iter().position(|&i| i == stored).unwrap_or(fits.len().saturating_sub(1))
+            };
             if let Some(i) = choose(RATE, &items, current) {
-                store(|s| s.rate = fits[i]);
+                store(|s| s.rate = fits.get(i).copied().unwrap_or(record::RATES.len()));
                 video::apply();
                 redraw_button(RATE);
             }
@@ -1259,9 +1287,16 @@ fn command(id: i32) {
         TRIM_CUT => video::cut_out(),
         TRIM_UNDO => video::undo_cut(),
         UPLOAD => {
+            let discord = if library::discord_webhook().is_some() {
+                "Discord: send to your server"
+            } else {
+                "Discord: set a webhook under More first"
+            };
             let entries = [
                 Entry::Item(1, "Catbox: link stays up, 200 MB max", false),
                 Entry::Item(2, "Litterbox: link lasts 3 days, 1 GB max", false),
+                Entry::Item(5, "Pixeldrain: link stays while the file is watched", false),
+                Entry::Item(6, discord, false),
                 Entry::Line,
                 Entry::Item(3, "Open Streamable in the browser", false),
                 Entry::Item(4, "Open YouTube upload in the browser", false),
@@ -1269,6 +1304,8 @@ fn command(id: i32) {
             match menu(Some(UPLOAD), &entries) {
                 n @ 1..=2 => video::upload(n as usize - 1),
                 n @ 3..=4 => video::upload_site(n == 4),
+                5 => video::upload(2),
+                6 => video::upload(3),
                 _ => {}
             }
         }
@@ -1498,9 +1535,20 @@ fn command(id: i32) {
             }
         }
         BACKUP_OFF => library::set_folder(library::Folder::Backup, None),
+        UPLOAD_SETUP => shell("open", &library::upload_settings()),
         n if (MONITOR..MONITOR + 8).contains(&n) => {
             store(|s| s.monitor = (n - MONITOR) as u32);
             video::apply();
+        }
+        n if (CODEC..CODEC + video::CODECS.len() as i32).contains(&n) => {
+            store(|s| s.codec = (n - CODEC) as usize);
+            video::apply();
+            redraw_all();
+        }
+        n if (QUALITY..QUALITY + video::QUALITY.len() as i32).contains(&n) => {
+            store(|s| s.quality = (n - QUALITY) as usize);
+            video::apply();
+            redraw_all();
         }
         n if (LIMIT..LIMIT + LIMITS.len() as i32).contains(&n) => {
             store(|s| s.limit_gb = LIMITS[(n - LIMIT) as usize]);

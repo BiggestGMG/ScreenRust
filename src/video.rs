@@ -14,6 +14,9 @@ use windows_sys::Win32::{
 /// Posted to the window by worker threads; lParam owns a `Box<Message>`.
 pub const WM_VIDEO: u32 = WM_APP + 4;
 pub const CLIP_LENGTHS: [u32; 5] = [15, 30, 60, 120, 300]; // seconds
+pub const CODECS: [&str; 3] = ["H.264 (plays everywhere)", "H.265 / HEVC (smaller)", "AV1 (newest cards)"];
+pub const QUALITY_NAMES: [&str; 3] = ["Standard", "High", "Smaller"];
+pub const QUALITY: [f64; 3] = [1.0, 1.5, 0.65]; // bitrate for each of QUALITY_NAMES
 const DISCORD_BYTES: u64 = 19_500_000; // the free limit is 20 MB
 const CARD: (i32, i32) = (192, 160); // logical card size
 const THUMB: (i32, i32) = (192, 108);
@@ -25,7 +28,7 @@ pub enum Message {
     Thumbnail(PathBuf, Option<Bitmap>, f64),
     /// A trim or shrink finished.
     Exported(Result<PathBuf, String>),
-    Uploaded(Result<String, String>),
+    Uploaded(Vec<(String, Result<String, String>)>),
     BackedUp(Result<(), String>),
     TrimFrames(Vec<Bitmap>),
 }
@@ -101,6 +104,7 @@ fn config(a: &App) -> Config {
     let s = a.settings;
     Config { resolution: s.resolution, rate: s.rate, sound: s.sound, mic: s.mic, keep: CLIP_LENGTHS[s.length],
         monitor: s.monitor, window: target(a), app_sound: s.app_sound, exact: s.exact, favor_recording: s.favor_recording,
+        codec: s.codec, quality: s.quality,
     }
 }
 
@@ -518,10 +522,22 @@ pub fn refresh() {
         // shortcut: thumbnails for the newest 60 clips only; page them if libraries get bigger.
         v.clips.iter().take(60).map(|c| c.path.clone()).filter(|p| !v.thumbs.contains_key(p)).collect()
     });
-    app(|a| {
-        for p in &missing {
-            a.video.thumbs.insert(p.clone(), (None, 0.0));
-        }
+    let cache = thumb_cache();
+    let missing: Vec<PathBuf> = app(|a| {
+        missing
+            .into_iter()
+            .filter(|p| {
+                // A kept thumbnail from an earlier run saves the decode.
+                if let Some((file, about)) = thumb_hash(p).and_then(|k| cache.get(&k).cloned())
+                    && let Ok(image) = crate::gfx::load(&file)
+                {
+                    a.video.thumbs.insert(p.clone(), (Some(image), about));
+                    return false;
+                }
+                a.video.thumbs.insert(p.clone(), (None, 0.0));
+                true
+            })
+            .collect()
     });
     if !missing.is_empty() {
         let target = window() as isize;
@@ -543,6 +559,33 @@ pub fn refresh() {
             }
         });
     }
+}
+
+/// A thumbnail kept between runs, so a big library opens fast. The file name holds
+/// the source file's stamp and the value shown under the card.
+fn thumb_hash(path: &Path) -> Option<String> {
+    use std::hash::{Hash, Hasher};
+    let meta = std::fs::metadata(path).ok()?;
+    let mtime = meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs();
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    path.hash(&mut hasher);
+    (mtime, meta.len()).hash(&mut hasher);
+    Some(format!("{:x}", hasher.finish()))
+}
+
+/// Kept thumbnails by their hash, with the value shown under each.
+fn thumb_cache() -> HashMap<String, (PathBuf, f64)> {
+    std::fs::read_dir(library::data_dir().join("thumbs"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let (hash, rest) = name.split_once('-')?;
+            let about = rest.strip_suffix(".png")?.parse().ok()?;
+            Some((hash.to_string(), (e.path(), about)))
+        })
+        .collect()
 }
 
 /// A thumbnail-sized copy with the picture's own shape, on black.
@@ -1049,30 +1092,92 @@ pub fn save_trim() {
     export("Trimming...", path, "trimmed", ranges, media::Target::Same);
 }
 
-/// `host` 0 is Catbox (kept), 1 is Litterbox (3 days).
+/// `host` 0 is Catbox (kept), 1 is Litterbox (3 days), 2 is Pixeldrain, 3 is Discord.
+/// Every selected file is uploaded and the links are collected in one reply.
 pub fn upload(host: usize) {
-    let Some((path, bytes, _)) = selected() else { return };
-    let (name, limit, address, warning) = if host == 0 {
-        ("Catbox", 200_000_000u64, "https://catbox.moe/user/api.php",
-         "It stays online, and an upload without an account cannot be deleted.")
-    } else {
-        ("Litterbox", 1_000_000_000u64, "https://litterbox.catbox.moe/resources/internals/api.php",
-         "It is deleted after 3 days.")
+    let chosen = chosen_all();
+    if chosen.is_empty() {
+        return;
+    }
+    let (name, limit, warning) = match host {
+        0 => ("Catbox", 200_000_000u64, "Links stay online, and an upload without an account cannot be deleted."),
+        1 => ("Litterbox", 1_000_000_000, "Links are deleted after 3 days."),
+        2 => ("Pixeldrain", 20_000_000_000, "The links are public while the files are kept."),
+        _ => ("Discord", 0, "The files go to your Discord server."),
     };
-    if bytes > limit {
-        crate::message(&format!("{name} takes files up to {} MB. Trim or shrink it first.", limit / 1_000_000), MB_ICONINFORMATION);
+    if host == 3 && library::discord_webhook().is_none() {
+        crate::message("Set your Discord webhook first: More > Upload services.", MB_ICONINFORMATION);
+        return;
+    }
+    let files: Vec<PathBuf> = chosen.iter().filter(|c| limit == 0 || c.1 <= limit).map(|c| c.0.clone()).collect();
+    if files.is_empty() {
+        crate::message(&format!("{name} takes files up to {} MB. Trim or shrink them first.", limit / 1_000_000), MB_ICONINFORMATION);
         return;
     }
     let question = format!(
-        "Upload {} to {name}?\n\nAnyone with the link can watch it. {warning}",
-        path.file_name().unwrap_or_default().to_string_lossy()
+        "Upload {} {} to {name}?\n\nAnyone with the link can watch {}. {warning}",
+        files.len(),
+        if files.len() == 1 { "file" } else { "files" },
+        if files.len() == 1 { "it" } else { "them" },
     );
     if crate::message(&question, MB_YESNO | MB_ICONWARNING) != IDYES {
         return;
     }
     app(|a| a.video.busy = Some("Uploading..."));
     crate::redraw_all();
-    background(move || Message::Uploaded(run_curl(address, (host == 1).then_some("72h"), &path)));
+    background(move || {
+        let results = files
+            .into_iter()
+            .map(|path| {
+                let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                let link = match host {
+                    0 => run_curl("https://catbox.moe/user/api.php", None, &path),
+                    1 => run_curl("https://litterbox.catbox.moe/resources/internals/api.php", Some("72h"), &path),
+                    2 => upload_pixeldrain(&path),
+                    _ => upload_discord(&path),
+                };
+                (name, link)
+            })
+            .collect();
+        Message::Uploaded(results)
+    });
+}
+
+/// POST a file to `address` as form field `field` and return the reply body.
+fn curl_upload(address: &str, field: &str, path: &Path) -> Result<String, String> {
+    use std::os::windows::process::CommandExt;
+    const NO_WINDOW: u32 = 0x0800_0000;
+    let system = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+    let mut curl = std::process::Command::new(format!(r"{system}\System32\curl.exe"));
+    curl.creation_flags(NO_WINDOW).args(["--silent", "--show-error", "--fail", "--max-time", "900"]);
+    curl.arg("-F").arg(format!("{field}=@\"{}\"", path.display())).arg(address);
+    let out = curl.output().map_err(|e| e.to_string())?;
+    let body = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if out.status.success() {
+        Ok(body)
+    } else {
+        let error = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        Err(if error.is_empty() { body } else { error })
+    }
+}
+
+/// The string value of `key` in a JSON reply, without a JSON parser.
+fn json_value(body: &str, key: &str) -> Option<String> {
+    let start = body.find(&format!("\"{key}\":\""))? + key.len() + 4;
+    let rest = &body[start..];
+    Some(rest[..rest.find('"')?].to_string())
+}
+
+fn upload_pixeldrain(path: &Path) -> Result<String, String> {
+    let body = curl_upload("https://pixeldrain.com/api/file", "file", path)?;
+    let id = json_value(&body, "id").ok_or(body)?;
+    Ok(format!("https://pixeldrain.com/u/{id}"))
+}
+
+fn upload_discord(path: &Path) -> Result<String, String> {
+    let hook = library::discord_webhook().ok_or("No Discord webhook is set.")?;
+    let body = curl_upload(&hook, "files[0]", path)?;
+    json_value(&body, "url").ok_or_else(|| "Discord accepted it but sent no link.".to_string())
 }
 
 /// Windows ships curl, so uploading needs no extra code.
@@ -1131,9 +1236,19 @@ pub fn handle(message: Message) {
             }
             crate::message(&text, MB_ICONWARNING);
         }
-        Message::Thumbnail(path, image, seconds) => app(|a| {
-            a.video.thumbs.insert(path, (image, seconds));
-        }),
+        Message::Thumbnail(path, image, seconds) => {
+            // Keep it, so the next run skips the decode.
+            if let (Some(image), Some(key)) = (&image, thumb_hash(&path)) {
+                let file = library::data_dir().join("thumbs").join(format!("{key}-{seconds}.png"));
+                if let Some(dir) = file.parent() {
+                    let _ = std::fs::create_dir_all(dir);
+                }
+                let _ = crate::gfx::save(image, &file);
+            }
+            app(|a| {
+                a.video.thumbs.insert(path, (image, seconds));
+            })
+        }
         Message::Exported(result) => {
             app(|a| a.video.busy = None);
             match result {
@@ -1145,18 +1260,21 @@ pub fn handle(message: Message) {
             next_job();
             crate::redraw_all();
         }
-        Message::Uploaded(result) => {
+        Message::Uploaded(results) => {
             app(|a| a.video.busy = None);
             crate::redraw_all();
-            match result {
-                Ok(link) => {
-                    let copied = if copy_text(&link) { "The link is on your clipboard." } else { "" };
-                    crate::message(&format!("Uploaded: {link}\n{copied}"), MB_ICONINFORMATION);
-                }
-                Err(e) => {
-                    crate::message(&format!("The upload failed: {e}"), MB_ICONERROR);
-                }
-            }
+            let links: Vec<String> = results.iter().filter_map(|(_, r)| r.as_ref().ok().cloned()).collect();
+            let copied =
+                if !links.is_empty() && copy_text(&links.join("\n")) { "The links are on your clipboard." } else { "" };
+            let lines: Vec<String> = results
+                .iter()
+                .map(|(name, r)| match r {
+                    Ok(link) => format!("{name}: {link}"),
+                    Err(e) => format!("{name} failed: {e}"),
+                })
+                .collect();
+            let icon = if links.is_empty() { MB_ICONERROR } else { MB_ICONINFORMATION };
+            crate::message(&format!("{}\n{copied}", lines.join("\n")), icon);
         }
         Message::BackedUp(result) => {
             if let Err(e) = result {
@@ -1536,6 +1654,17 @@ mod tests {
         assert!((w / h - 16.0 / 9.0).abs() < 0.03, "shape kept: {w}x{h}");
         assert_eq!((r.top + r.bottom) / 2, 280, "centered in the whole area");
         assert!(r.left >= 0 && r.right <= 1000 && r.top >= 0 && r.bottom <= 560);
+    }
+
+    #[test]
+    fn json_values_are_read_without_a_parser() {
+        use super::json_value;
+        assert_eq!(json_value(r#"{"id":"abc123","name":"clip.mp4"}"#, "id"), Some("abc123".into()));
+        assert_eq!(
+            json_value(r#"{"attachments":[{"url":"https://cdn.discordapp.com/x.mp4"}]}"#, "url"),
+            Some("https://cdn.discordapp.com/x.mp4".into())
+        );
+        assert_eq!(json_value("nope", "id"), None);
     }
 
     #[test]

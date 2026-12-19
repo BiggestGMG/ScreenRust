@@ -4,7 +4,7 @@
 //! in memory; saving a clip only writes those packets to a file.
 //! Capture uses DXGI desktop duplication, so nothing is injected into games.
 use crate::gpu::{self, Screen};
-use crate::encoder::{self, Audio, Muxer, Packet, Pool, Ring, SECOND, Video};
+use crate::encoder::{self, Audio, Codec, Muxer, Packet, Pool, Ring, SECOND, Video};
 use crate::media::{self, Format};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
@@ -29,10 +29,11 @@ pub const RESOLUTIONS: [u32; 6] = [360, 480, 720, 1080, 1440, 2160];
 pub const RATES: [u32; 7] = [15, 24, 30, 60, 120, 144, 240];
 
 /// Video bits per second: more for a bigger or smoother picture, but less than in proportion.
-pub fn bitrate(height: u32, fps: u32) -> u32 {
+/// `quality` scales it up or down for the same picture.
+pub fn bitrate(height: u32, fps: u32, quality: f64) -> u32 {
     let size = (height as f64 / 720.0).powf(1.7);
     let rate = (fps as f64 / 30.0).powf(0.7);
-    (2_500_000.0 * size * rate) as u32
+    (2_500_000.0 * size * rate * quality) as u32
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -47,6 +48,8 @@ pub struct Config {
     pub monitor: u32,
     pub window: isize,   // 0 records the whole screen
     pub app_sound: bool, // only the recorded window's sound
+    pub codec: usize,    // index into crate::video::CODECS
+    pub quality: usize,  // index into crate::video::QUALITY
 }
 
 /// The strings are the game or app name that goes into the file name.
@@ -134,7 +137,7 @@ fn splice(
     }
     muxer.finish(video[next].time)?;
 
-    let mut encoder = Video::standalone(format)?;
+    let mut encoder = Video::standalone(format, encoder::codec_of(&kinds.0.0))?;
     let mut packets = Vec::new();
     let step = SECOND / format.fps as i64;
     let mut shown: Option<Vec<u8>> = None; // the picture on screen at the cut
@@ -385,9 +388,10 @@ fn process_client(process: u32) -> Result<IAudioClient> {
 }
 
 /// Exactly `samples` stereo samples: the sources mixed, silence where one has nothing.
-/// (Loopback delivers no data at all while nothing is playing.)
-pub fn mix(queues: &mut [(&mut VecDeque<i16>, u32)], samples: usize) -> Vec<i16> {
-    let mut out = vec![0i16; samples * 2];
+/// (Loopback delivers no data at all while nothing is playing.) The buffer is reused.
+pub fn mix(queues: &mut [(&mut VecDeque<i16>, u32)], samples: usize, out: &mut Vec<i16>) {
+    out.clear();
+    out.resize(samples * 2, 0);
     for (q, percent) in queues {
         let n = q.len().min(out.len());
         for (slot, sample) in out.iter_mut().zip(q.drain(..n)) {
@@ -395,7 +399,6 @@ pub fn mix(queues: &mut [(&mut VecDeque<i16>, u32)], samples: usize) -> Vec<i16>
             *slot = slot.saturating_add(scaled as i16);
         }
     }
-    out
 }
 
 // ---------------------------------------------------------------- the loop
@@ -432,18 +435,27 @@ fn size_changed(now: (u32, u32), wanted: (u32, u32)) -> bool {
 struct Pipeline {
     video: Video,
     pool: Option<Pool>, // graphics-card frames, for a hardware encoder
+    codec: Codec,       // what actually runs, which may not be the one asked for
 }
 
-fn pipeline(screen: &Screen, format: Format) -> Result<Pipeline> {
-    if screen.on_card()
-        && let Ok(manager) = screen.manager()
-        && let Ok(video) = Video::new(Some(&manager), format)
-        && video.hardware()
-        && let Ok(pool) = Pool::new(&manager, format)
-    {
-        return Ok(Pipeline { video, pool: Some(pool) });
+fn pipeline(screen: &Screen, format: Format, codec: Codec) -> Result<Pipeline> {
+    let manager = match screen.on_card().then(|| screen.manager()).and_then(Result::ok) {
+        Some(manager) => manager,
+        None => return Ok(Pipeline { video: Video::new(None, format, codec)?, pool: None, codec }),
+    };
+    let mut wanted = vec![codec];
+    if codec != Codec::H264 {
+        wanted.push(Codec::H264); // the card may not encode this one
     }
-    Ok(Pipeline { video: Video::new(None, format)?, pool: None })
+    for codec in wanted {
+        if let Ok(video) = Video::new(Some(&manager), format, codec)
+            && video.hardware()
+            && let Ok(pool) = Pool::new(&manager, format)
+        {
+            return Ok(Pipeline { video, pool: Some(pool), codec });
+        }
+    }
+    Ok(Pipeline { video: Video::new(None, format, Codec::H264)?, pool: None, codec: Codec::H264 })
 }
 
 fn run(
@@ -456,12 +468,15 @@ fn run(
     // A monitor that has been unplugged falls back to the main one.
     let index = if (config.monitor as usize) < monitors.len() { config.monitor } else { 0 };
     let monitor = monitors.get(index as usize).ok_or_else(windows::core::Error::empty)?;
-    let target = RESOLUTIONS[config.resolution.min(RESOLUTIONS.len() - 1)];
-    let fps = RATES[config.rate.min(RATES.len() - 1)];
+    let target = RESOLUTIONS.get(config.resolution).copied();
+    let codec = [encoder::Codec::H264, encoder::Codec::Hevc, encoder::Codec::Av1][config.codec.min(2)];
+    let quality = crate::video::QUALITY[config.quality.min(crate::video::QUALITY.len() - 1)];
     // Single-window clips take the window's shape.
     let from = if config.window == 0 { (monitor.width, monitor.height) } else { gpu::window_size(config.window)? };
-    let (mut width, mut height) = fit_size(from, target);
-    let mut format = Format { width, height, fps, bitrate: bitrate(height, fps) };
+    // A missing height means the screen's own: the limit is the PC, not a list.
+    let (mut width, mut height) = fit_size(from, target.unwrap_or(from.1));
+    let fps = RATES.get(config.rate).copied().unwrap_or(monitor.hz.max(15));
+    let mut format = Format { width, height, fps, bitrate: bitrate(height, fps, quality) };
     let mut screen = Screen::new(index, config.window, (width, height), fps)?;
     let mut epoch = 0u32; // changes with the video's size
     let mut resizing: Option<((u32, u32), Instant)> = None; // a new size, and since when
@@ -471,7 +486,11 @@ fn run(
     screen.set_priority(card);
     unsafe { SetThreadPriority(GetCurrentThread(), thread) };
 
-    let Pipeline { mut video, mut pool } = pipeline(&screen, format)?;
+    let Pipeline { mut video, mut pool, codec: used } = pipeline(&screen, format, codec)?;
+    let mut codec_ok = used == codec;
+    if !codec_ok {
+        report(Event::Failed(format!("This graphics card cannot encode {}. Recording in H.264.", crate::video::CODECS[config.codec.min(2)])));
+    }
     if cfg!(test) {
         let how = if pool.is_some() { "graphics card, no copies" } else { "processor" };
         println!("encoding on the {how}");
@@ -507,7 +526,7 @@ fn run(
     let mut last_key = -SECOND;
     let mut changed = true;
     let (mut nv12, mut bgra) = (Vec::new(), Vec::new());
-    let (mut pictures, mut sounds) = (Vec::new(), Vec::new());
+    let (mut pictures, mut sounds, mut mixed) = (Vec::new(), Vec::new(), Vec::new());
     let (began, mut encoded) = (Instant::now(), 0u64);
     let step = Duration::from_secs_f64(1.0 / fps as f64);
     let mut next = Instant::now();
@@ -544,7 +563,8 @@ fn run(
         }
         if due > 0 && config.window != 0 {
             // A game going fullscreen (or back) changes its size: follow it, once it has settled.
-            let wanted = fit_size(screen.content(), target);
+            let content = screen.content();
+            let wanted = fit_size(content, target.unwrap_or(content.1));
             resizing = match resizing {
                 _ if !size_changed((width, height), wanted) => None,
                 Some((size, since)) if size == wanted => Some((size, since)),
@@ -560,9 +580,15 @@ fn run(
                     ring.video.push_back(p);
                 }
                 (width, height) = size;
-                format = Format { width, height, fps, bitrate: bitrate(height, fps) };
+                format = Format { width, height, fps, bitrate: bitrate(height, fps, quality) };
                 screen.set_size(size)?;
-                Pipeline { video, pool } = pipeline(&screen, format)?;
+                let Pipeline { video: v, pool: p, codec: used } = pipeline(&screen, format, codec)?;
+                video = v;
+                pool = p;
+                if used != codec && codec_ok {
+                    codec_ok = false;
+                    report(Event::Failed("The graphics card stopped encoding this format. Recording in H.264.".into()));
+                }
                 epoch += 1;
                 last_key = -SECOND;
                 changed = true;
@@ -620,7 +646,8 @@ fn run(
                     .iter_mut()
                     .map(|(s, loopback)| (&mut s.queue, if *loopback { GAME_VOLUME.load(Relaxed) } else { mic_volume() }))
                     .collect();
-                sound.encode(&mix(&mut queues, n), samples, &mut sounds)?;
+                mix(&mut queues, n, &mut mixed);
+                sound.encode(&mixed, samples, &mut sounds)?;
                 samples = target;
             }
         }
@@ -739,10 +766,13 @@ mod tests {
     fn mixing_pads_silence_and_saturates() {
         let mut a: VecDeque<i16> = [30000, -30000].into();
         let mut b: VecDeque<i16> = [30000, 5, 7, 7].into();
-        assert_eq!(mix(&mut [(&mut a, 100), (&mut b, 100)], 3), [32767, -29995, 7, 7, 0, 0]);
+        let mut out = Vec::new();
+        mix(&mut [(&mut a, 100), (&mut b, 100)], 3, &mut out);
+        assert_eq!(out, [32767, -29995, 7, 7, 0, 0]);
         assert!(a.is_empty() && b.is_empty());
         let mut c: VecDeque<i16> = [1000, 20000].into();
-        assert_eq!(mix(&mut [(&mut c, 200)], 1), [2000, 32767]);
+        mix(&mut [(&mut c, 200)], 1, &mut out);
+        assert_eq!(out, [2000, 32767]);
     }
 }
 
@@ -782,7 +812,7 @@ mod live {
         crate::gfx::gdiplus_start();
         let out = PathBuf::from(std::env::var_os("SCREENRUST_TEST_DIR").expect("SCREENRUST_TEST_DIR"));
         let pick = |name: &str, fallback| std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(fallback);
-        let config = Config { resolution: pick("RES", 2), rate: pick("FPS", 2), sound: true, mic: false, keep: 10, exact: std::env::var_os("INSTANT").is_none(), favor_recording: false, monitor: 0, window: pick_window(), app_sound: std::env::var_os("APP").is_some() };
+        let config = Config { resolution: pick("RES", 2), rate: pick("FPS", 2), sound: true, mic: false, keep: 10, exact: std::env::var_os("INSTANT").is_none(), favor_recording: false, monitor: 0, window: pick_window(), app_sound: std::env::var_os("APP").is_some(), codec: pick("CODEC", 0), quality: pick("QUALITY", 0) };
         let events = Arc::new(Mutex::new(Vec::new()));
         let seen = events.clone();
         let cpu = cpu_seconds();

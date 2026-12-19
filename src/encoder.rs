@@ -15,6 +15,34 @@ use windows::{
 
 pub const SECOND: i64 = 10_000_000;
 
+/// The compressed picture format. H.264 plays everywhere; the others are smaller.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Codec {
+    H264,
+    Hevc,
+    Av1,
+}
+
+impl Codec {
+    fn subtype(self) -> GUID {
+        match self {
+            Codec::H264 => MFVideoFormat_H264,
+            Codec::Hevc => MFVideoFormat_HEVC,
+            Codec::Av1 => MFVideoFormat_AV1,
+        }
+    }
+}
+
+/// The codec of an already-encoded stream, read from its media type.
+pub fn codec_of(kind: &IMFMediaType) -> Codec {
+    let subtype = unsafe { kind.GetGUID(&MF_MT_SUBTYPE) }.unwrap_or(MFVideoFormat_H264);
+    match subtype {
+        s if s == MFVideoFormat_HEVC => Codec::Hevc,
+        s if s == MFVideoFormat_AV1 => Codec::Av1,
+        _ => Codec::H264,
+    }
+}
+
 /// One compressed frame or block of sound. Cheap to clone: the bytes are shared.
 #[derive(Clone)]
 pub struct Packet {
@@ -100,38 +128,39 @@ pub struct Video {
 
 impl Video {
     /// `manager` shares the capture's graphics device; None forces the processor encoder.
-    pub fn new(manager: Option<&IMFDXGIDeviceManager>, f: Format) -> Result<Video> {
+    pub fn new(manager: Option<&IMFDXGIDeviceManager>, f: Format, codec: Codec) -> Result<Video> {
+        let subtype = codec.subtype();
         if let Some(manager) = manager {
             let found = transforms(
                 MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_HARDWARE, MFMediaType_Video, Some(MFVideoFormat_NV12),
-                MFVideoFormat_H264,
+                subtype,
             );
             for activate in found {
-                if let Ok(video) = unsafe { activate.ActivateObject() }.and_then(|t| Self::configure(t, Some(manager), true, f)) {
+                if let Ok(video) = unsafe { activate.ActivateObject() }.and_then(|t| Self::configure(t, Some(manager), true, f, codec)) {
                     return Ok(video);
                 }
             }
         }
         let found = transforms(
             MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_SYNCMFT, MFMediaType_Video, Some(MFVideoFormat_NV12),
-            MFVideoFormat_H264,
+            subtype,
         );
         let activate = found.first().ok_or_else(windows::core::Error::empty)?;
-        Self::configure(unsafe { activate.ActivateObject()? }, None, false, f)
+        Self::configure(unsafe { activate.ActivateObject()? }, None, false, f, codec)
     }
 
     /// The hardware encoder fed from system memory, for re-encoding a second or so.
     /// Configured like the recording one, so the two streams can be joined.
-    pub fn standalone(f: Format) -> Result<Video> {
+    pub fn standalone(f: Format, codec: Codec) -> Result<Video> {
         let found = transforms(
             MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_HARDWARE, MFMediaType_Video, Some(MFVideoFormat_NV12),
-            MFVideoFormat_H264,
+            codec.subtype(),
         );
         let activate = found.first().ok_or_else(windows::core::Error::empty)?;
-        Self::configure(unsafe { activate.ActivateObject()? }, None, true, f)
+        Self::configure(unsafe { activate.ActivateObject()? }, None, true, f, codec)
     }
 
-    fn configure(transform: IMFTransform, manager: Option<&IMFDXGIDeviceManager>, hardware: bool, f: Format) -> Result<Video> {
+    fn configure(transform: IMFTransform, manager: Option<&IMFDXGIDeviceManager>, hardware: bool, f: Format, codec: Codec) -> Result<Video> {
         unsafe {
             if hardware {
                 transform.GetAttributes()?.SetUINT32(&MF_TRANSFORM_ASYNC_UNLOCK, 1)?;
@@ -140,25 +169,30 @@ impl Video {
                 transform.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, manager.as_raw() as usize)?;
             }
             let events = if hardware { Some(transform.cast()?) } else { None };
-            let codec = transform.cast::<ICodecAPI>().ok();
-            if let Some(codec) = &codec {
+            let codec_api = transform.cast::<ICodecAPI>().ok();
+            if let Some(codec_api) = &codec_api {
                 // No reordering delay, and the frame rate is kept steady by rate control.
-                let _ = codec.SetValue(&CODECAPI_AVLowLatencyMode, &VARIANT::from(true));
-                let _ = codec.SetValue(
+                let _ = codec_api.SetValue(&CODECAPI_AVLowLatencyMode, &VARIANT::from(true));
+                let _ = codec_api.SetValue(
                     &CODECAPI_AVEncCommonRateControlMode,
                     &VARIANT::from(eAVEncCommonRateControlMode_UnconstrainedVBR.0 as u32),
                 );
-                let _ = codec.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &VARIANT::from(f.bitrate));
-                let _ = codec.SetValue(&CODECAPI_AVEncMPVGOPSize, &VARIANT::from(f.fps));
+                let _ = codec_api.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &VARIANT::from(f.bitrate));
+                let _ = codec_api.SetValue(&CODECAPI_AVEncMPVGOPSize, &VARIANT::from(f.fps));
+                // Encoders favor speed by default; these spend the spare time on smaller files.
+                let _ = codec_api.SetValue(&CODECAPI_AVEncCommonQualityVsSpeed, &VARIANT::from(75u32));
+                let _ = codec_api.SetValue(&CODECAPI_AVEncH264CABACEnable, &VARIANT::from(true));
             }
-            let out = media::video_type(&MFVideoFormat_H264, f)?;
+            let out = media::video_type(&codec.subtype(), f)?;
             out.SetUINT32(&MF_MT_AVG_BITRATE, f.bitrate)?;
-            out.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_High.0 as u32)?;
+            if codec == Codec::H264 {
+                out.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_High.0 as u32)?;
+            }
             transform.SetOutputType(0, &out, 0)?;
             transform.SetInputType(0, &media::video_type(&MFVideoFormat_NV12, f)?, 0)?;
             transform.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)?;
             transform.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)?;
-            Ok(Video { transform, events, wanted: 0, waiting: VecDeque::new(), codec })
+            Ok(Video { transform, events, wanted: 0, waiting: VecDeque::new(), codec: codec_api })
         }
     }
 
@@ -271,6 +305,7 @@ impl Video {
 
 pub struct Audio {
     transform: IMFTransform,
+    pcm_bytes: Vec<u8>, // reused for every block
 }
 
 impl Audio {
@@ -290,7 +325,7 @@ impl Audio {
             input.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, RATE * 4)?;
             transform.SetInputType(0, &input, 0)?;
             transform.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)?;
-            Ok(Audio { transform })
+            Ok(Audio { transform, pcm_bytes: Vec::new() })
         }
     }
 
@@ -300,9 +335,12 @@ impl Audio {
 
     /// `first` is the index of the first stereo sample.
     pub fn encode(&mut self, pcm: &[i16], first: u64, out: &mut Vec<Packet>) -> Result<()> {
-        let bytes: Vec<u8> = pcm.iter().flat_map(|s| s.to_le_bytes()).collect();
+        self.pcm_bytes.clear();
+        for s in pcm {
+            self.pcm_bytes.extend_from_slice(&s.to_le_bytes());
+        }
         let time = |n: u64| n as i64 * SECOND / RATE as i64;
-        let input = media::sample(&bytes, time(first), time(pcm.len() as u64 / 2))?;
+        let input = media::sample(&self.pcm_bytes, time(first), time(pcm.len() as u64 / 2))?;
         unsafe { self.transform.ProcessInput(0, &input, 0)? };
         while let Some(done) = pull(&self.transform)? {
             out.push(packet(&done)?);
