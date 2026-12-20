@@ -61,7 +61,7 @@ impl Settings {
             mode: RECT_MODE, delay: 0, key: hotkey::DEFAULT, copy: true, save: true,
             ask: true, outline: false, outline_color: 0, notify: false, tray: false,
             video: false, replay: false, length: 1, resolution: 2, rate: 2, monitor: 0, limit_gb: 50, autoclean: false, autostart: false,
-            follow_game: false, app_sound: false, clip_sound: true, talk: false,
+            follow_game: true, app_sound: false, clip_sound: true, talk: false,
             talk_key: [0x56, 0, 0, 0, 0, 0],    // V
             mute_key: [0x11, 0x78, 0, 0, 0, 0], // Ctrl+F9
             game_volume: 100, mic_volume: 100,

@@ -1554,9 +1554,9 @@ pub fn draw(a: &mut App, dc: HDC, area: RECT) {
         let second = format!("Or press {} to record.", hotkey::name(a.settings.record_key));
         ui::text(dc, &second, line(mid + px(2)), ui::MUTED, DT_CENTER);
     } else {
-        // Keep the scroll inside the content.
+        // Keep the scroll inside the content, above the status line.
         let rows_bottom = card_rect(area, a.video.clips.len() - 1, 0, dpi).bottom + px(16);
-        a.video.scroll = a.video.scroll.clamp(0, (rows_bottom - area.bottom).max(0));
+        a.video.scroll = a.video.scroll.clamp(0, (rows_bottom - (area.bottom - px(28))).max(0));
         for (i, clip) in a.video.clips.iter().enumerate() {
             let r = card_rect(area, i, a.video.scroll, dpi);
             if r.bottom < area.top || r.top > area.bottom {
