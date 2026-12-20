@@ -59,6 +59,7 @@ fn badge_class() -> String {
 
 thread_local! {
     static BADGE_TEXT: RefCell<String> = const { RefCell::new(String::new()) };
+    static BADGE_DIM: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 pub fn hide_badge() {
@@ -71,7 +72,8 @@ pub fn hide_badge() {
 }
 
 /// A small label in the top right corner of `over`'s picture, left out of captures.
-pub fn badge(over: HWND, text: &str, dpi: i32) {
+/// `dim` makes it quiet: see-through, muted words, no accent stripe.
+pub fn badge(over: HWND, text: &str, dpi: i32, dim: bool) {
     let px = |v: i32| v * dpi / 96;
     let (width, height) = (px(112), px(20));
     unsafe {
@@ -94,14 +96,15 @@ pub fn badge(over: HWND, text: &str, dpi: i32) {
                 WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_LAYERED,
                 name.as_ptr(), null(), WS_POPUP, x, y, width, height, null_mut(), null_mut(), instance, null(),
             );
-            SetLayeredWindowAttributes(badge, 0, 255, LWA_ALPHA);
+            SetLayeredWindowAttributes(badge, 0, if dim { 140 } else { 255 }, LWA_ALPHA);
             SetWindowDisplayAffinity(badge, EXCLUDE_FROM_CAPTURE);
             BADGE_TEXT.set(text.to_string());
+            BADGE_DIM.set(dim);
             ShowWindow(badge, SW_SHOWNOACTIVATE);
         } else {
             SetWindowPos(badge, HWND_TOPMOST, x, y, width, height, SWP_NOACTIVATE);
         }
-        if BADGE_TEXT.replace(text.to_string()) != text {
+        if BADGE_TEXT.replace(text.to_string()) != text || BADGE_DIM.replace(dim) != dim {
             InvalidateRect(badge, null(), 0);
         }
     }
@@ -116,10 +119,14 @@ unsafe extern "system" fn badge_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
                 let dc = BeginPaint(hwnd, &mut ps);
                 let mut r: RECT = zeroed();
                 GetClientRect(hwnd, &mut r);
+                let dim = BADGE_DIM.get();
                 ui::fill(dc, &r, ui::BAR);
-                ui::fill(dc, &RECT { right: 3, ..r }, ui::ACCENT);
-                let inner = RECT { left: 3, ..r };
-                BADGE_TEXT.with_borrow(|t| ui::text(dc, t, inner, ui::TEXT, DT_CENTER | DT_VCENTER | DT_SINGLELINE));
+                if !dim {
+                    ui::fill(dc, &RECT { right: 3, ..r }, ui::ACCENT);
+                }
+                let inner = RECT { left: if dim { 0 } else { 3 }, ..r };
+                let ink = if dim { ui::MUTED } else { ui::TEXT };
+                BADGE_TEXT.with_borrow(|t| ui::small(dc, t, inner, ink, DT_CENTER | DT_VCENTER | DT_SINGLELINE));
                 EndPaint(hwnd, &ps);
                 0
             }
@@ -157,7 +164,7 @@ mod tests {
 
     #[test]
     fn the_badge_is_click_through_and_left_out_of_captures() {
-        badge(unsafe { GetDesktopWindow() }, "Clip 3 min ago", 96);
+        badge(unsafe { GetDesktopWindow() }, "Clip 3 min ago", 96, false);
         unsafe {
             let window = FindWindowW(wide(&badge_class()).as_ptr(), null());
             assert!(!window.is_null());

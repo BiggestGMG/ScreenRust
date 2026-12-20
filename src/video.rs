@@ -367,18 +367,18 @@ fn last_clip_text(a: &App) -> String {
 
 /// The timer over the recorded window: only while replay runs and that window is the one in front.
 pub fn tick_badge() {
-    let (over, text, dpi) = app(|a| {
-        let live = a.settings.badge && a.video.recorder.is_some();
+    let (over, text, dpi, dim) = app(|a| {
+        let live = a.settings.badge != 0 && a.video.recorder.is_some();
         let text = match a.video.last_clip.and_then(|t| t.elapsed().ok()) {
             Some(since) => format!("Clip {}", ago(since.as_secs())),
             None => "No clip yet".into(),
         };
-        (if live { target(a) } else { 0 }, text, a.scale)
+        (if live { target(a) } else { 0 }, text, a.scale, a.settings.badge == 2)
     });
     let window = over as HWND;
     let in_front = over != 0 && unsafe { GetForegroundWindow() == window && IsIconic(window) == 0 };
     if in_front {
-        popup::badge(window, &text, dpi);
+        popup::badge(window, &text, dpi, dim);
     } else {
         popup::hide_badge();
     }
@@ -448,6 +448,7 @@ pub fn watch_for_game() {
 
 /// Start, stop or restart the capture thread to match the settings.
 pub fn apply() {
+    gpu::CAPTURE_BORDER.store(app(|a| a.settings.capture_border), Relaxed);
     let (wanted, running, main, replay, key, record_key, recording) = app(|a| {
         let alive = a.video.recorder.as_ref().is_some_and(Recorder::alive);
         let wanted = ((replaying(a) || a.video.recording.is_some()) && has_target(a)).then(|| config(a));
@@ -1297,7 +1298,7 @@ pub fn caption_menu() {
         texts.push(format!("Remove {f:.1}-{t:.1} s: {text}"));
     }
     let entries: Vec<crate::Entry> =
-        texts.iter().enumerate().map(|(i, text)| crate::Entry::Item(i as i32 + 1, text, false)).collect();
+        texts.iter().enumerate().map(|(i, text)| crate::item(i as i32 + 1, text, false)).collect();
     match crate::menu(Some(crate::CAPTION), &entries) {
         1 => {
             let Some(text) = crate::input::ask_text("Caption", "The words to show on the clip.", "") else { return };

@@ -45,7 +45,8 @@ pub struct Settings {
     pub window: [i32; 4], // last position and size; zero width means never saved
     pub maximized: bool,
     pub favor_recording: bool,
-    pub badge: bool, // the "last clip" timer over the game
+    pub badge: usize,  // the "last clip" timer: 0 off, 1 full, 2 dim
+    pub capture_border: bool, // the yellow border Windows draws around a captured window
     pub sound: bool,
     pub mic: bool,
     pub clip_key: hotkey::Combo,
@@ -67,7 +68,7 @@ impl Settings {
             talk_key: [0x56, 0, 0, 0, 0, 0],    // V
             mute_key: [0x11, 0x78, 0, 0, 0, 0], // Ctrl+F9
             game_volume: 100, mic_volume: 100,
-            exact: true, interface: 100, window: [0; 4], maximized: false, favor_recording: false, badge: true, sound: true, mic: false,
+            exact: true, interface: 100, window: [0; 4], maximized: false, favor_recording: false, badge: 1, capture_border: false, sound: true, mic: false,
             clip_key: [0x77, 0, 0, 0, 0, 0],      // F8
             record_key: [0x11, 0x77, 0, 0, 0, 0], // Ctrl+F8
             codec: 0, quality: 0, separate_mic: false, auto_update: true, countdown: true,
@@ -99,7 +100,8 @@ impl Settings {
                 "interface" if (75..=175).contains(&n) => s.interface = n as u32,
                 "maximized" => s.maximized = n != 0,
                 "favor_recording" => s.favor_recording = n != 0,
-                "badge" => s.badge = n != 0,
+                "badge" => s.badge = n.min(2),
+                "capture_border" => s.capture_border = n != 0,
                 "window" => {
                     let parts: Vec<i32> = v.split(',').filter_map(|p| p.trim().parse().ok()).collect();
                     if let Ok(all) = <[i32; 4]>::try_from(parts)
@@ -138,8 +140,8 @@ impl Settings {
             self.video as u8, self.replay as u8, self.length, self.resolution, self.rate, self.sound as u8, self.mic as u8,
             list(self.clip_key), list(self.record_key), self.codec, self.quality
         ) + &format!(
-            "favor_recording={}\nbadge={}\n",
-            self.favor_recording as u8, self.badge as u8
+            "favor_recording={}\nbadge={}\ncapture_border={}\n",
+            self.favor_recording as u8, self.badge, self.capture_border as u8
         ) + &format!(
             "exact={}\ninterface={}\nmaximized={}\nwindow={},{},{},{}\n",
             self.exact as u8, self.interface, self.maximized as u8,
@@ -224,7 +226,7 @@ mod tests {
             video: true, replay: true, length: 4, resolution: 3, rate: 1, monitor: 1, limit_gb: 200, autoclean: true, autostart: true,
             follow_game: true, app_sound: true, clip_sound: false, talk: true,
             talk_key: [0x42, 0, 0, 0, 0, 0], mute_key: [0x7A, 0, 0, 0, 0, 0], game_volume: 50, mic_volume: 200,
-            exact: false, interface: 150, window: [-8, 40, 900, 600], maximized: true, favor_recording: true, badge: false, sound: false, mic: true,
+            exact: false, interface: 150, window: [-8, 40, 900, 600], maximized: true, favor_recording: true, badge: 2, capture_border: true, sound: false, mic: true,
             clip_key: [0x78, 0, 0, 0, 0, 0], record_key: [0x10, 0x78, 0, 0, 0, 0],
             codec: 1, quality: 2, separate_mic: true, auto_update: false, countdown: false,
         };

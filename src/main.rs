@@ -137,6 +137,7 @@ const INTERFACE_SIZES: [u32; 7] = [75, 90, 100, 110, 125, 150, 175];
 const EXACT: i32 = 227;
 const FAVOR: i32 = 228;
 const BADGE: i32 = 229;
+const BORDER: i32 = 251;
 const FULLSCREEN: i32 = 230;
 const CODEC: i32 = 231; // + index into video::CODECS
 const QUALITY: i32 = 234; // + index into video::QUALITY_NAMES
@@ -894,10 +895,46 @@ fn draw_button(d: &DRAWITEMSTRUCT) {
     });
 }
 
-enum Entry<'a> {
-    Item(i32, &'a str, bool), // command, text, checked
+enum Entry {
+    Item(i32, String, bool), // command, text, checked
     Line,
-    Sub(&'a str, Vec<(i32, String, bool)>),
+    Sub(String, Vec<Entry>), // a submenu, which may hold anything
+}
+
+fn item(id: i32, text: impl Into<String>, checked: bool) -> Entry {
+    Entry::Item(id, text.into(), checked)
+}
+
+fn sub(title: impl Into<String>, entries: Vec<Entry>) -> Entry {
+    Entry::Sub(title.into(), entries)
+}
+
+/// Plain choices as entries: (command, text, checked).
+fn choices(items: Vec<(i32, String, bool)>) -> Vec<Entry> {
+    items.into_iter().map(|(id, text, checked)| item(id, text, checked)).collect()
+}
+
+/// Add entries to a menu, submenus included.
+unsafe fn add_entries(menu: HMENU, entries: &[Entry]) {
+    unsafe {
+        let flags = |checked: bool| if checked { MF_STRING | MF_CHECKED } else { MF_STRING };
+        for e in entries {
+            match e {
+                Entry::Item(id, text, checked) => {
+                    AppendMenuW(menu, flags(*checked), *id as usize, wide(text).as_ptr());
+                }
+                Entry::Line => {
+                    AppendMenuW(menu, MF_SEPARATOR, 0, null());
+                }
+                Entry::Sub(title, inner) => {
+                    let sub = CreatePopupMenu();
+                    add_entries(sub, inner);
+                    // The parent menu owns and destroys the submenu.
+                    AppendMenuW(menu, MF_POPUP, sub as usize, wide(title).as_ptr());
+                }
+            }
+        }
+    }
 }
 
 /// Show a popup menu under `button` (or at the pointer) and return the chosen command.
@@ -915,26 +952,8 @@ fn menu(button: Option<i32>, entries: &[Entry]) -> i32 {
                 GetCursorPos(&mut at);
             }
         }
-        let flags = |checked: bool| if checked { MF_STRING | MF_CHECKED } else { MF_STRING };
         let menu = CreatePopupMenu();
-        for e in entries {
-            match e {
-                Entry::Item(id, text, checked) => {
-                    AppendMenuW(menu, flags(*checked), *id as usize, wide(text).as_ptr());
-                }
-                Entry::Line => {
-                    AppendMenuW(menu, MF_SEPARATOR, 0, null());
-                }
-                Entry::Sub(title, items) => {
-                    let sub = CreatePopupMenu();
-                    for (id, text, checked) in items {
-                        AppendMenuW(sub, flags(*checked), *id as usize, wide(text).as_ptr());
-                    }
-                    // The parent menu owns and destroys the submenu.
-                    AppendMenuW(menu, MF_POPUP, sub as usize, wide(title).as_ptr());
-                }
-            }
-        }
+        add_entries(menu, entries);
         SetForegroundWindow(main); // lets a tray menu close on an outside click
         let pick = TrackPopupMenu(menu, TPM_RETURNCMD, at.x, at.y, 0, main, null());
         DestroyMenu(menu);
@@ -945,7 +964,7 @@ fn menu(button: Option<i32>, entries: &[Entry]) -> i32 {
 /// A menu of numbered choices; returns the picked index.
 fn choose(button: i32, items: &[String], current: usize) -> Option<usize> {
     let entries: Vec<Entry> =
-        items.iter().enumerate().map(|(i, s)| Entry::Item(i as i32 + 1, s, i == current)).collect();
+        items.iter().enumerate().map(|(i, s)| item(i as i32 + 1, s, i == current)).collect();
     let pick = menu(Some(button), &entries);
     (pick > 0).then(|| pick as usize - 1)
 }
@@ -1028,79 +1047,95 @@ fn more_menu() {
         .collect();
     let mut entries = Vec::new();
     for (id, text, on) in &moved {
-        entries.push(Entry::Item(*id, text, *on));
+        entries.push(item(*id, text, *on));
     }
     if !moved.is_empty() {
         entries.push(Entry::Line);
     }
     if has && !s.video {
         entries.extend([
-            Entry::Item(PRINT, "Print...\tCtrl+P", false),
-            Entry::Item(OPEN_WITH, "Open with...", false),
-            Entry::Item(CLEAR, "Erase all ink and shapes", false),
+            item(PRINT, "Print...\tCtrl+P", false),
+            item(OPEN_WITH, "Open with...", false),
+            item(CLEAR, "Erase all ink and shapes", false),
             Entry::Line,
         ]);
+    }
+    let badges = vec![
+        (BADGE, "Off".to_string(), s.badge == 0),
+        (BADGE + 2, "Dim".to_string(), s.badge == 2),
+        (BADGE + 1, "Full".to_string(), s.badge == 1),
+    ];
+    let mut files = vec![
+        item(FOLDER, "Open screenshots folder", false),
+        item(SHOTS_DIR, "Change screenshots folder...", false),
+        item(VIDEOS_DIR, "Change videos folder...", false),
+        item(BACKUP_DIR, "Back up starred clips to...", false),
+    ];
+    if library::folder(library::Folder::Backup).is_some() {
+        files.push(item(BACKUP_OFF, "Stop backing up", false));
+    }
+    let screens_list: Vec<(i32, String, bool)> = screens
+        .iter()
+        .enumerate()
+        .map(|(i, m)| (MONITOR + i as i32, format!("Screen {}: {}x{}", i + 1, m.width, m.height), i as u32 == s.monitor))
+        .collect();
+    let mut recording = vec![
+        sub("Video codec", choices(video::CODECS.iter().enumerate().map(|(i, c)| (
+            CODEC + i as i32,
+            if video::codec_available(i) { c.to_string() } else { format!("{c} - not supported here") },
+            i == s.codec,
+        )).collect())),
+        sub("Clip quality", choices(video::QUALITY_NAMES.iter().enumerate().map(|(i, q)| (QUALITY + i as i32, q.to_string(), i == s.quality)).collect())),
+        item(COUNTDOWN, "Count down before recording", s.countdown),
+        item(SEPARATE_MIC, "Keep the microphone as a separate track", s.separate_mic),
+        item(EXACT, "Exact clip length (off saves instantly)", s.exact),
+        item(FAVOR, "Prioritize recording over the game", s.favor_recording),
+        item(AUTOSTART, "Turn Replay on when a game is fullscreen", s.autostart),
+        item(APP_SOUND, "Only the recorded window's sound", s.app_sound),
+        item(CLIP_SOUND, "Play a sound when a clip is saved", s.clip_sound),
+        item(TALK, "Mic is push-to-talk", s.talk),
+        sub("Computer sound volume", choices(volumes(GAME_VOLUME, s.game_volume))),
+        sub("Mic volume", choices(volumes(MIC_VOLUME, s.mic_volume))),
+        sub("The last-clip timer", choices(badges)),
+        item(BORDER, "Show the border around the recorded window", s.capture_border),
+    ];
+    if screens.len() > 1 {
+        recording.push(sub("Record which screen", choices(screens_list)));
     }
     entries.extend([
-        Entry::Item(FOLDER, "Open screenshots folder", false),
-        Entry::Item(SHOTS_DIR, "Change screenshots folder...", false),
-        Entry::Item(VIDEOS_DIR, "Change videos folder...", false),
-        Entry::Item(BACKUP_DIR, "Back up starred clips to...", false),
-        Entry::Item(UPLOAD_SETUP, if library::discord_webhook().is_some() { "Change Discord webhook..." } else { "Set Discord webhook..." }, false),
-        Entry::Item(SHORTCUT, &shortcut, false),
-        Entry::Item(CLIP_SHORTCUT, &clip_shortcut, false),
-        Entry::Item(RECORD_SHORTCUT, &record_shortcut, false),
+        sub("Files and folders", files),
+        sub("Shortcuts", vec![
+            item(SHORTCUT, &shortcut, false),
+            item(CLIP_SHORTCUT, &clip_shortcut, false),
+            item(RECORD_SHORTCUT, &record_shortcut, false),
+            item(TALK_SHORTCUT, &talk_shortcut, false),
+            item(MUTE_SHORTCUT, &mute_shortcut, false),
+        ]),
+        sub("Snips", vec![
+            item(ASK, "Ask to save unsaved snips", s.ask),
+            item(OUTLINE, "Outline new snips", s.outline),
+            sub("Outline color", choices(colors)),
+        ]),
+        sub("Recording", recording),
+        sub("Storage", vec![
+            sub("Video storage limit", choices(limits)),
+            item(AUTOCLEAN, "Auto-clean: recycle oldest unstarred over the limit", s.autoclean),
+        ]),
+        sub("Window and startup", vec![
+            item(TRAY, "Keep running in the tray when closed", s.tray),
+            item(NOTIFY, "Notify after a shortcut snip instead of opening", s.notify),
+            item(STARTUP, "Start with Windows", settings::starts_with_windows()),
+            sub("Interface size", choices(sizes)),
+            item(FULLSCREEN, "Fullscreen (F11)", false),
+        ]),
+        sub("Uploads and updates", vec![
+            item(UPLOAD_SETUP, if library::discord_webhook().is_some() { "Change Discord webhook..." } else { "Set Discord webhook..." }, false),
+            item(CHECK_UPDATE, "Check for updates now", false),
+            item(AUTO_UPDATE, "Check for updates automatically", s.auto_update),
+        ]),
         Entry::Line,
-        Entry::Item(ASK, "Ask to save unsaved snips", s.ask),
-        Entry::Item(OUTLINE, "Outline new snips", s.outline),
-        Entry::Sub("Outline color", colors),
-        Entry::Item(NOTIFY, "Notify after a shortcut snip instead of opening", s.notify),
-        Entry::Item(TRAY, "Keep running in the tray when closed", s.tray),
-        Entry::Item(STARTUP, "Start with Windows", settings::starts_with_windows()),
-        Entry::Item(CHECK_UPDATE, "Check for updates now", false),
-        Entry::Item(AUTO_UPDATE, "Check for updates automatically", s.auto_update),
-        Entry::Line,
-        Entry::Sub("Video storage limit", limits),
-        Entry::Item(AUTOCLEAN, "Auto-clean: recycle oldest unstarred over the limit", s.autoclean),
-        Entry::Item(AUTOSTART, "Turn Replay on when a game is fullscreen", s.autostart),
+        item(EXIT, "Exit", false),
     ]);
-    if s.video {
-        entries.extend([
-            Entry::Line,
-            Entry::Sub("Video codec", video::CODECS.iter().enumerate().map(|(i, c)| (
-                CODEC + i as i32,
-                if video::codec_available(i) { c.to_string() } else { format!("{c} - not supported here") },
-                i == s.codec,
-            )).collect()),
-            Entry::Sub("Clip quality", video::QUALITY_NAMES.iter().enumerate().map(|(i, q)| (QUALITY + i as i32, q.to_string(), i == s.quality)).collect()),
-            Entry::Item(CLIP_SOUND, "Play a sound when a clip is saved", s.clip_sound),
-            Entry::Item(COUNTDOWN, "Count down before recording", s.countdown),
-            Entry::Item(SEPARATE_MIC, "Keep the microphone as a separate track", s.separate_mic),
-            Entry::Item(APP_SOUND, "Only the recorded window's sound", s.app_sound),
-            Entry::Item(TALK, "Mic is push-to-talk", s.talk),
-            Entry::Item(TALK_SHORTCUT, &talk_shortcut, false),
-            Entry::Item(MUTE_SHORTCUT, &mute_shortcut, false),
-            Entry::Sub("Computer sound volume", volumes(GAME_VOLUME, s.game_volume)),
-            Entry::Sub("Mic volume", volumes(MIC_VOLUME, s.mic_volume)),
-        ]);
-    }
-    if library::folder(library::Folder::Backup).is_some() {
-        entries.push(Entry::Item(BACKUP_OFF, "Stop backing up", false));
-    }
-    if screens.len() > 1 {
-        let list = screens
-            .iter()
-            .enumerate()
-            .map(|(i, m)| (MONITOR + i as i32, format!("Screen {}: {}x{}", i + 1, m.width, m.height), i as u32 == s.monitor))
-            .collect();
-        entries.push(Entry::Sub("Record which screen", list));
-    }
-    if s.video {
-        entries.push(Entry::Item(EXACT, "Exact clip length (off saves instantly)", s.exact));
-        entries.push(Entry::Item(FAVOR, "Prioritize recording over the game", s.favor_recording));
-        entries.push(Entry::Item(BADGE, "Show time since last clip over the game", s.badge));
-    }
-    entries.extend([Entry::Line, Entry::Sub("Interface size", sizes), Entry::Item(FULLSCREEN, "Fullscreen", false), Entry::Item(EXIT, "Exit", false)]);
     let pick = menu(Some(MORE), &entries);
     if pick > 0 {
         command(pick);
@@ -1328,12 +1363,12 @@ fn command(id: i32) {
         STAR => video::star(),
         COMPRESS => {
             let mut entries = vec![
-                Entry::Item(1, "Fit Discord's 20 MB", false),
-                Entry::Item(2, "Nearly the same, smaller file", false),
-                Entry::Item(3, "Small (720p)", false),
+                item(1, "Fit Discord's 20 MB", false),
+                item(2, "Nearly the same, smaller file", false),
+                item(3, "Small (720p)", false),
             ];
             if media::has_hevc_encoder() {
-                entries.push(Entry::Item(4, "Smallest: HEVC (may not play on phones)", false));
+                entries.push(item(4, "Smallest: HEVC (may not play on phones)", false));
             }
             let pick = menu(Some(COMPRESS), &entries);
             if pick > 0 {
@@ -1358,13 +1393,13 @@ fn command(id: i32) {
                 "Discord: set a webhook under More first"
             };
             let entries = [
-                Entry::Item(1, "Catbox: link stays up, 200 MB max", false),
-                Entry::Item(2, "Litterbox: link lasts 3 days, 1 GB max", false),
-                Entry::Item(5, "Pixeldrain: link stays while the file is watched", false),
-                Entry::Item(6, discord, false),
+                item(1, "Catbox: link stays up, 200 MB max", false),
+                item(2, "Litterbox: link lasts 3 days, 1 GB max", false),
+                item(5, "Pixeldrain: link stays while the file is watched", false),
+                item(6, discord, false),
                 Entry::Line,
-                Entry::Item(3, "Open Streamable in the browser", false),
-                Entry::Item(4, "Open YouTube upload in the browser", false),
+                item(3, "Open Streamable in the browser", false),
+                item(4, "Open YouTube upload in the browser", false),
             ];
             match menu(Some(UPLOAD), &entries) {
                 n @ 1..=2 => video::upload(n as usize - 1),
@@ -1426,11 +1461,11 @@ fn command(id: i32) {
             let kinds = [ShapeKind::Line, ShapeKind::Arrow, ShapeKind::Rect, ShapeKind::Oval];
             let names = ["Line", "Arrow", "Rectangle", "Oval"];
             let mut entries: Vec<Entry> =
-                (0..4).map(|i| Entry::Item(i as i32 + 1, names[i], shape == kinds[i])).collect();
+                (0..4).map(|i| item(i as i32 + 1, names[i], shape == kinds[i])).collect();
             let mut fills = vec![(100, "No fill".to_string(), fill.is_none())];
             fills.extend(COLORS.iter().enumerate().map(|(i, c)| (101 + i as i32, c.0.to_string(), fill == Some(i))));
             entries.push(Entry::Line);
-            entries.push(Entry::Sub("Fill", fills));
+            entries.push(sub("Fill", choices(fills)));
             match menu(Some(SHAPES), &entries) {
                 n @ 1..=4 => {
                     app(|a| a.shape = kinds[n as usize - 1]);
@@ -1547,9 +1582,13 @@ fn command(id: i32) {
             store(|s| s.favor_recording = !s.favor_recording);
             video::apply();
         }
-        BADGE => {
-            store(|s| s.badge = !s.badge);
+        n if (BADGE..BADGE + 3).contains(&n) => {
+            store(|s| s.badge = (n - BADGE) as usize);
             video::tick_badge();
+        }
+        BORDER => {
+            store(|s| s.capture_border = !s.capture_border);
+            video::apply();
         }
         EXACT => {
             store(|s| s.exact = !s.exact);
@@ -1678,10 +1717,10 @@ fn apply_tray() {
 
 fn tray_menu() {
     let entries = [
-        Entry::Item(NEW, "New snip", false),
-        Entry::Item(SHOW, "Open ScreenRust", false),
+        item(NEW, "New snip", false),
+        item(SHOW, "Open ScreenRust", false),
         Entry::Line,
-        Entry::Item(EXIT, "Exit", false),
+        item(EXIT, "Exit", false),
     ];
     let pick = menu(None, &entries);
     if pick > 0 {
