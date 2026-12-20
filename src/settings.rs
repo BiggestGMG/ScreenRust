@@ -54,6 +54,7 @@ pub struct Settings {
     pub quality: usize, // index into video::QUALITY
     pub separate_mic: bool, // the microphone as its own audio track
     pub auto_update: bool,  // check GitHub for a newer version
+    pub countdown: bool,    // wait 3 seconds before a manual recording
 }
 
 impl Settings {
@@ -69,7 +70,7 @@ impl Settings {
             exact: true, interface: 100, window: [0; 4], maximized: false, favor_recording: false, badge: true, sound: true, mic: false,
             clip_key: [0x77, 0, 0, 0, 0, 0],      // F8
             record_key: [0x11, 0x77, 0, 0, 0, 0], // Ctrl+F8
-            codec: 0, quality: 0, separate_mic: false, auto_update: true,
+            codec: 0, quality: 0, separate_mic: false, auto_update: true, countdown: true,
         };
         for (k, v) in text.lines().filter_map(|l| l.split_once('=')) {
             let n: usize = v.trim().parse().unwrap_or(0);
@@ -114,6 +115,7 @@ impl Settings {
                 "quality" if n < crate::video::QUALITY.len() => s.quality = n,
                 "separate_mic" => s.separate_mic = n != 0,
                 "auto_update" => s.auto_update = n != 0,
+                "countdown" => s.countdown = n != 0,
                 "mode" if n <= FULL_MODE => s.mode = n,
                 "delay" if DELAYS.contains(&n) => s.delay = n,
                 "copy" => s.copy = n != 0,
@@ -150,10 +152,10 @@ impl Settings {
             "monitor={}\nlimit_gb={}\nautoclean={}\nautostart={}\n",
             self.monitor, self.limit_gb, self.autoclean as u8, self.autostart as u8
         ) + &format!(
-            "mode={}\ndelay={}\ncopy={}\nsave={}\nkey={}\nask={}\noutline={}\noutline_color={}\nnotify={}\ntray={}\nseparate_mic={}\nauto_update={}\n",
+            "mode={}\ndelay={}\ncopy={}\nsave={}\nkey={}\nask={}\noutline={}\noutline_color={}\nnotify={}\ntray={}\nseparate_mic={}\nauto_update={}\ncountdown={}\n",
             self.mode, self.delay, self.copy as u8, self.save as u8, list(self.key), self.ask as u8,
             self.outline as u8, self.outline_color, self.notify as u8, self.tray as u8, self.separate_mic as u8,
-            self.auto_update as u8
+            self.auto_update as u8, self.countdown as u8
         )
     }
 
@@ -224,7 +226,7 @@ mod tests {
             talk_key: [0x42, 0, 0, 0, 0, 0], mute_key: [0x7A, 0, 0, 0, 0, 0], game_volume: 50, mic_volume: 200,
             exact: false, interface: 150, window: [-8, 40, 900, 600], maximized: true, favor_recording: true, badge: false, sound: false, mic: true,
             clip_key: [0x78, 0, 0, 0, 0, 0], record_key: [0x10, 0x78, 0, 0, 0, 0],
-            codec: 1, quality: 2, separate_mic: true, auto_update: false,
+            codec: 1, quality: 2, separate_mic: true, auto_update: false, countdown: false,
         };
         assert_eq!(Settings::parse(&s.text()), s);
         assert_eq!(Settings::parse("mode=99\ndelay=7\noutline_color=50\njunk"), Settings::parse(""));

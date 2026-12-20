@@ -182,6 +182,31 @@ pub fn discord_webhook() -> Option<String> {
         .map(str::to_string)
 }
 
+/// Picture settings saved for a game: (resolution, rate, quality).
+pub fn profile(exe: &str) -> Option<(usize, usize, usize)> {
+    profile_in(&lines("profiles.txt"), exe)
+}
+
+fn profile_in(all: &[String], exe: &str) -> Option<(usize, usize, usize)> {
+    all.iter().find_map(|l| {
+        let (name, values) = l.split_once('=')?;
+        if name != exe {
+            return None;
+        }
+        let v: Vec<usize> = values.split(',').filter_map(|n| n.trim().parse().ok()).collect();
+        <[usize; 3]>::try_from(v).ok().map(|v| (v[0], v[1], v[2]))
+    })
+}
+
+/// Keep a game's picture settings, newest first, and drop the oldest beyond 30.
+pub fn set_profile(exe: &str, resolution: usize, rate: usize, quality: usize) {
+    let key = format!("{exe}=");
+    let mut kept: Vec<String> = lines("profiles.txt").into_iter().filter(|l| !l.starts_with(&key)).collect();
+    kept.insert(0, format!("{key}{resolution},{rate},{quality}"));
+    kept.truncate(30);
+    write_lines("profiles.txt", kept);
+}
+
 /// Returns whether the clip is starred now.
 pub fn toggle_star(clip: &Path) -> bool {
     let Some(name) = clip.file_name().map(|n| n.to_string_lossy().into_owned()) else { return false };
@@ -279,6 +304,14 @@ mod tests {
         assert_eq!(over_limit(&clips, 200), Vec::<usize>::new());
         assert_eq!(over_limit(&clips, 100), [3]);
         assert_eq!(over_limit(&clips, 0), [3, 1]);
+    }
+
+    #[test]
+    fn a_games_profile_is_found_by_its_exe_name() {
+        let all = ["robloxplayerbeta=3,2,0".to_string(), "minecraft=2,1,1".to_string()];
+        assert_eq!(profile_in(&all, "minecraft"), Some((2, 1, 1)));
+        assert_eq!(profile_in(&all, "robloxplayerbeta"), Some((3, 2, 0)));
+        assert_eq!(profile_in(&all, "portal2"), None);
     }
 
     #[test]

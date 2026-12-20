@@ -147,6 +147,12 @@ const GIF: i32 = 241;
 const CAPTION: i32 = 242;
 const CHECK_UPDATE: i32 = 243;
 const AUTO_UPDATE: i32 = 244;
+const SEARCH: i32 = 245;
+const SORT: i32 = 246;
+const VOLUME: i32 = 247;
+const SPEED: i32 = 248;
+const STEP: i32 = 249;
+const COUNTDOWN: i32 = 250;
 
 pub struct App {
     pub settings: Settings,
@@ -180,6 +186,8 @@ pub struct App {
     pub fullscreen: bool, // no bars, the window covers the screen
     saved_style: u32,     // window style before fullscreen
     saved_place: Option<WINDOWPLACEMENT>, // where the window was before fullscreen
+    pub volume: u32,      // player volume, percent
+    pub speed: f32,       // player speed
 }
 
 impl App {
@@ -237,7 +245,7 @@ fn new_app() -> App {
         colors: [3, 0, 5, 3], sizes: [2, 2, 3, 2], shape: ShapeKind::Rect, fill: None, selected: None,
         cropping: None, guide: None, zoom: None, pan: (0, 0), drag: Drag::None, dirty: false,
         auto_path: None, busy: false, from_shortcut: false, was_visible: true, snip: None, video: video::State::default(), rebinding: 0,
-        fullscreen: false, saved_style: 0, saved_place: None,
+        fullscreen: false, saved_style: 0, saved_place: None, volume: 100, speed: 1.0,
     }
 }
 
@@ -726,6 +734,11 @@ fn label(id: i32) -> String {
         MERGE => "Merge".into(),
         GALLERY => "Gallery".into(),
         FILTER => a.video.filter.as_ref().map_or("All games".into(), |f| f.chars().take(12).collect()),
+        SEARCH => match a.video.search.is_empty() {
+            true => "Search".into(),
+            false => format!("Find: {}", a.video.search.chars().take(8).collect::<String>()),
+        },
+        SORT => video::SORTS_SHORT[a.video.sort.min(4)].into(),
         COPY_FILE => "Copy file".into(),
         TRIM => "Trim".into(),
         COMPRESS => "Compress".into(),
@@ -739,6 +752,9 @@ fn label(id: i32) -> String {
         TRIM_CANCEL => "Back".into(),
         GIF => "GIF".into(),
         CAPTION => "Caption".into(),
+        VOLUME => format!("{}%", a.volume),
+        SPEED => format!("{}x", a.speed),
+        STEP => "Step".into(),
         TRIM_SAVE => "Save trimmed".into(),
         TRIM_CUT => "Cut out".into(),
         TRIM_UNDO => "Undo cut".into(),
@@ -1058,6 +1074,7 @@ fn more_menu() {
             )).collect()),
             Entry::Sub("Clip quality", video::QUALITY_NAMES.iter().enumerate().map(|(i, q)| (QUALITY + i as i32, q.to_string(), i == s.quality)).collect()),
             Entry::Item(CLIP_SOUND, "Play a sound when a clip is saved", s.clip_sound),
+            Entry::Item(COUNTDOWN, "Count down before recording", s.countdown),
             Entry::Item(SEPARATE_MIC, "Keep the microphone as a separate track", s.separate_mic),
             Entry::Item(APP_SOUND, "Only the recorded window's sound", s.app_sound),
             Entry::Item(TALK, "Mic is push-to-talk", s.talk),
@@ -1225,6 +1242,7 @@ fn command(id: i32) {
             };
             if let Some(i) = choose(RESOLUTION, &items, current) {
                 store(|s| s.resolution = fits.get(i).copied().unwrap_or(record::RESOLUTIONS.len()));
+                video::remember_profile();
                 video::apply();
                 redraw_button(RESOLUTION);
             }
@@ -1249,6 +1267,7 @@ fn command(id: i32) {
             };
             if let Some(i) = choose(RATE, &items, current) {
                 store(|s| s.rate = fits.get(i).copied().unwrap_or(record::RATES.len()));
+                video::remember_profile();
                 video::apply();
                 redraw_button(RATE);
             }
@@ -1288,6 +1307,24 @@ fn command(id: i32) {
             }
         }
         COPY_FILE => video::copy_file(),
+        SEARCH => {
+            let now = app(|a| a.video.search.clone());
+            if let Some(text) =
+                input::ask_text("Search", "Show only files whose name contains this text. Leave it empty for all.", &now)
+            {
+                app(|a| a.video.search = text.trim().to_string());
+                video::refresh();
+                redraw_all();
+            }
+        }
+        SORT => {
+            let items: Vec<String> = video::SORTS.iter().map(|s| s.to_string()).collect();
+            if let Some(i) = choose(SORT, &items, app(|a| a.video.sort)) {
+                app(|a| a.video.sort = i);
+                video::refresh();
+                redraw_all();
+            }
+        }
         STAR => video::star(),
         COMPRESS => {
             let mut entries = vec![
@@ -1311,6 +1348,9 @@ fn command(id: i32) {
         TRIM_UNDO => video::undo_cut(),
         GIF => video::export_gif(),
         CAPTION => video::caption_menu(),
+        VOLUME => video::cycle_volume(),
+        SPEED => video::cycle_speed(),
+        STEP => video::step_frame(),
         UPLOAD => {
             let discord = if library::discord_webhook().is_some() {
                 "Discord: send to your server"
@@ -1585,6 +1625,7 @@ fn command(id: i32) {
         }
         n if (QUALITY..QUALITY + video::QUALITY.len() as i32).contains(&n) => {
             store(|s| s.quality = (n - QUALITY) as usize);
+            video::remember_profile();
             video::apply();
             redraw_all();
         }
@@ -1613,6 +1654,7 @@ fn command(id: i32) {
             store(|s| s.separate_mic = !s.separate_mic);
             video::apply();
         }
+        COUNTDOWN => store(|s| s.countdown = !s.countdown),
         CHECK_UPDATE => update::check(main),
         AUTO_UPDATE => store(|s| s.auto_update = !s.auto_update),
         SHOW => show_window(),
@@ -1715,6 +1757,7 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 video::tick_age();
             }
             WM_TIMER if wp == video::PLAY_TIMER => video::tick(),
+            WM_TIMER if wp == video::COUNTDOWN_TIMER => video::tick_countdown(),
             WM_TIMER if wp == 7 => video::tick_badge(),
             WM_TIMER => redraw_button(REC),
             WM_DROPFILES => {
@@ -1825,8 +1868,24 @@ fn shortcut(msg: &MSG) -> bool {
             video::open_selected();
             return true;
         }
+        (false, VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN) if app(|a| a.library() && a.video.trim.is_none()) => {
+            let step = match msg.wParam as u16 {
+                VK_LEFT => -1,
+                VK_RIGHT => 1,
+                VK_UP => -video::columns_now(),
+                _ => video::columns_now(),
+            };
+            video::move_selection(step);
+            return true;
+        }
         (false, VK_ESCAPE) if app(|a| a.library() && a.video.trim.is_none() && !a.video.selected.is_empty()) => {
             video::select_none();
+            return true;
+        }
+        (false, VK_ESCAPE) if app(|a| a.library() && a.video.trim.is_none() && !a.video.search.is_empty()) => {
+            app(|a| a.video.search.clear());
+            video::refresh();
+            redraw_all();
             return true;
         }
         (false, VK_DELETE) => {

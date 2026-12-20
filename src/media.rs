@@ -318,6 +318,14 @@ pub fn duration(path: &Path) -> Result<f64> {
     Ok(ticks as f64 / SECOND as f64)
 }
 
+/// Frames per second of the video stream.
+pub fn rate(path: &Path) -> Result<f64> {
+    let source = reader(path, false)?;
+    let native = unsafe { source.GetNativeMediaType(VIDEO, 0)? };
+    let rate = unsafe { native.GetUINT64(&MF_MT_FRAME_RATE)? };
+    Ok(((rate >> 32) as f64 / (rate as u32).max(1) as f64).max(1.0))
+}
+
 fn seek(reader: &IMFSourceReader, seconds: f64) -> Result<()> {
     let position = PROPVARIANT::from((seconds.max(0.0) * SECOND as f64) as i64);
     unsafe { reader.SetCurrentPosition(&GUID::zeroed(), &position) }

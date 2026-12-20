@@ -79,6 +79,22 @@ impl Player {
         let _ = unsafe { self.media.SetPosition(&GUID::zeroed(), &at) };
     }
 
+    pub fn volume(&self, percent: u32) {
+        let _ = unsafe { self.media.SetVolume(percent.min(100) as f32 / 100.0) };
+    }
+
+    pub fn speed(&self, rate: f32) {
+        let _ = unsafe { self.media.SetRate(rate) };
+    }
+
+    /// One frame forward, paused.
+    pub fn step(&mut self, seconds: f64) {
+        self.pause();
+        if let Some(at) = self.position() {
+            self.seek(at + seconds);
+        }
+    }
+
     pub fn position(&self) -> Option<f64> {
         let value = unsafe { self.media.GetPosition(&GUID::zeroed()) }.ok()?;
         i64::try_from(&value).ok().map(|t| t as f64 / SECOND)

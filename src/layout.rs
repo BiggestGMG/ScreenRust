@@ -24,9 +24,9 @@ const GALLERY_HEADER: Bar = Bar {
     drop: &[],
 };
 const GALLERY_FOOTER: Bar = Bar {
-    left: &[],
+    left: &[(SEARCH, 96), (SORT, 104)],
     right: &[(PLAY, 66), (COPY_FILE, 86), (STAR, 64), (RENAME, 76), (UPLOAD, 72), (DELETE, 70), (VIDEO_FOLDER, 100)],
-    drop: &[VIDEO_FOLDER, RENAME, UPLOAD],
+    drop: &[VIDEO_FOLDER, RENAME, UPLOAD, SORT, SEARCH],
 };
 const FOOTER: Bar = Bar {
     left: &[(AUTOCOPY, 118), (AUTOSAVE, 118)],
@@ -42,14 +42,21 @@ const VIDEO_HEADER: Bar = Bar {
     drop: &[FILTER, RATE, RESOLUTION, LENGTH, TARGET],
 };
 const VIDEO_FOOTER: Bar = Bar {
-    left: &[(SOUND, 92), (MIC, 76)],
+    left: &[(SOUND, 92), (MIC, 76), (0, 8), (SEARCH, 96), (SORT, 104)],
     right: &[
         (PLAY, 66), (COPY_FILE, 86), (STAR, 64), (RENAME, 76), (MERGE, 76), (COMPRESS, 104), (UPLOAD, 72), (DELETE, 70),
         (VIDEO_FOLDER, 100),
     ],
-    drop: &[VIDEO_FOLDER, RENAME, MERGE, UPLOAD, COMPRESS, STAR, COPY_FILE, MIC, SOUND],
+    drop: &[VIDEO_FOLDER, RENAME, MERGE, UPLOAD, COMPRESS, STAR, COPY_FILE, MIC, SOUND, SORT, SEARCH],
 };
-const TRIM_FOOTER: Bar = Bar { left: &[(TRIM_CANCEL, 80), (PLAY_PAUSE, 80), (TRIM_CUT, 90), (TRIM_UNDO, 90), (GIF, 60), (CAPTION, 84)], right: &[(TRIM_SAVE, 140)], drop: &[] };
+const TRIM_FOOTER: Bar = Bar {
+    left: &[
+        (TRIM_CANCEL, 80), (PLAY_PAUSE, 80), (TRIM_CUT, 90), (TRIM_UNDO, 90), (VOLUME, 76), (SPEED, 60), (STEP, 60),
+        (GIF, 60), (CAPTION, 84),
+    ],
+    right: &[(TRIM_SAVE, 140)],
+    drop: &[STEP, SPEED, VOLUME, GIF, CAPTION],
+};
 pub const TOOLS: [i32; 9] = [PEN, PENCIL, HIGHLIGHT, ERASER, SHAPES, COLOR, SIZE, GUIDES, CROP];
 
 #[derive(Clone, Copy, PartialEq, Debug)]
