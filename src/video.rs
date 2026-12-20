@@ -17,6 +17,27 @@ pub const CLIP_LENGTHS: [u32; 5] = [15, 30, 60, 120, 300]; // seconds
 pub const CODECS: [&str; 3] = ["H.264 (plays everywhere)", "H.265 / HEVC (smaller)", "AV1 (newest cards)"];
 pub const QUALITY_NAMES: [&str; 3] = ["Standard", "High", "Smaller"];
 pub const QUALITY: [f64; 3] = [1.0, 1.5, 0.65]; // bitrate for each of QUALITY_NAMES
+
+/// The codec at a menu index.
+pub fn codec_at(index: usize) -> crate::encoder::Codec {
+    use crate::encoder::Codec;
+    [Codec::H264, Codec::Hevc, Codec::Av1][index.min(2)]
+}
+
+/// Whether this PC can encode the codec at a menu index.
+pub fn codec_available(index: usize) -> bool {
+    crate::encoder::available(codec_at(index))
+}
+
+/// Forget a saved codec this PC cannot encode, so the menus match what runs.
+pub fn check_codec() {
+    if !codec_available(app(|a| a.settings.codec)) {
+        app(|a| {
+            a.settings.codec = 0;
+            a.settings.store();
+        });
+    }
+}
 const DISCORD_BYTES: u64 = 19_500_000; // the free limit is 20 MB
 const CARD: (i32, i32) = (192, 160); // logical card size
 const THUMB: (i32, i32) = (192, 108);
@@ -1328,23 +1349,16 @@ fn curl_upload(address: &str, field: &str, path: &Path) -> Result<String, String
     }
 }
 
-/// The string value of `key` in a JSON reply, without a JSON parser.
-fn json_value(body: &str, key: &str) -> Option<String> {
-    let start = body.find(&format!("\"{key}\":\""))? + key.len() + 4;
-    let rest = &body[start..];
-    Some(rest[..rest.find('"')?].to_string())
-}
-
 fn upload_pixeldrain(path: &Path) -> Result<String, String> {
     let body = curl_upload("https://pixeldrain.com/api/file", "file", path)?;
-    let id = json_value(&body, "id").ok_or(body)?;
+    let id = library::json_value(&body, "id").ok_or(body)?;
     Ok(format!("https://pixeldrain.com/u/{id}"))
 }
 
 fn upload_discord(path: &Path) -> Result<String, String> {
     let hook = library::discord_webhook().ok_or("No Discord webhook is set.")?;
     let body = curl_upload(&hook, "files[0]", path)?;
-    json_value(&body, "url").ok_or_else(|| "Discord accepted it but sent no link.".to_string())
+    library::json_value(&body, "url").ok_or_else(|| "Discord accepted it but sent no link.".to_string())
 }
 
 /// Windows ships curl, so uploading needs no extra code.
@@ -1824,17 +1838,6 @@ mod tests {
         assert!((w / h - 16.0 / 9.0).abs() < 0.03, "shape kept: {w}x{h}");
         assert_eq!((r.top + r.bottom) / 2, 280, "centered in the whole area");
         assert!(r.left >= 0 && r.right <= 1000 && r.top >= 0 && r.bottom <= 560);
-    }
-
-    #[test]
-    fn json_values_are_read_without_a_parser() {
-        use super::json_value;
-        assert_eq!(json_value(r#"{"id":"abc123","name":"clip.mp4"}"#, "id"), Some("abc123".into()));
-        assert_eq!(
-            json_value(r#"{"attachments":[{"url":"https://cdn.discordapp.com/x.mp4"}]}"#, "url"),
-            Some("https://cdn.discordapp.com/x.mp4".into())
-        );
-        assert_eq!(json_value("nope", "id"), None);
     }
 
     #[test]

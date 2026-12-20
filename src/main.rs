@@ -1,6 +1,7 @@
 #![windows_subsystem = "windows"]
 //! ScreenRust: Snipping Tool and Snip & Sketch, small and fast.
 mod canvas;
+mod dialog;
 mod doc;
 mod encoder;
 mod gfx;
@@ -23,6 +24,7 @@ mod settings;
 mod share;
 mod tray;
 mod ui;
+mod update;
 mod video;
 mod writer;
 
@@ -33,7 +35,7 @@ use gfx::{Bitmap, wide};
 use settings::{DELAYS, MODES, Settings};
 use std::{cell::RefCell, mem::zeroed, path::Path, path::PathBuf, ptr::null, ptr::null_mut};
 use windows_sys::Win32::{
-    Foundation::*, Graphics::Dwm::*, Graphics::Gdi::*, System::Com::*, System::LibraryLoader::GetModuleHandleW,
+    Foundation::*, Graphics::Dwm::*, Graphics::Gdi::*, System::Com::*, System::DataExchange::COPYDATASTRUCT, System::LibraryLoader::GetModuleHandleW,
     System::LibraryLoader::GetProcAddress, System::LibraryLoader::LoadLibraryW,
     System::SystemInformation::GetLocalTime, UI::Controls::DRAWITEMSTRUCT, UI::Controls::Dialogs::*, UI::HiDpi::*,
     UI::Input::KeyboardAndMouse::*, UI::Shell::*, UI::WindowsAndMessaging::*,
@@ -143,6 +145,8 @@ const MERGE: i32 = 238;
 const SEPARATE_MIC: i32 = 239;
 const GIF: i32 = 241;
 const CAPTION: i32 = 242;
+const CHECK_UPDATE: i32 = 243;
+const AUTO_UPDATE: i32 = 244;
 
 pub struct App {
     pub settings: Settings,
@@ -267,7 +271,7 @@ fn window() -> HWND {
 }
 
 pub fn message(text: &str, flags: u32) -> i32 {
-    unsafe { MessageBoxW(window(), wide(text).as_ptr(), wide("ScreenRust").as_ptr(), flags) }
+    dialog::message(text, flags)
 }
 
 pub fn known_folder(id: &windows_sys::core::GUID) -> PathBuf {
@@ -1037,6 +1041,8 @@ fn more_menu() {
         Entry::Item(NOTIFY, "Notify after a shortcut snip instead of opening", s.notify),
         Entry::Item(TRAY, "Keep running in the tray when closed", s.tray),
         Entry::Item(STARTUP, "Start with Windows", settings::starts_with_windows()),
+        Entry::Item(CHECK_UPDATE, "Check for updates now", false),
+        Entry::Item(AUTO_UPDATE, "Check for updates automatically", s.auto_update),
         Entry::Line,
         Entry::Sub("Video storage limit", limits),
         Entry::Item(AUTOCLEAN, "Auto-clean: recycle oldest unstarred over the limit", s.autoclean),
@@ -1045,7 +1051,11 @@ fn more_menu() {
     if s.video {
         entries.extend([
             Entry::Line,
-            Entry::Sub("Video codec", video::CODECS.iter().enumerate().map(|(i, c)| (CODEC + i as i32, c.to_string(), i == s.codec)).collect()),
+            Entry::Sub("Video codec", video::CODECS.iter().enumerate().map(|(i, c)| (
+                CODEC + i as i32,
+                if video::codec_available(i) { c.to_string() } else { format!("{c} - not supported here") },
+                i == s.codec,
+            )).collect()),
             Entry::Sub("Clip quality", video::QUALITY_NAMES.iter().enumerate().map(|(i, q)| (QUALITY + i as i32, q.to_string(), i == s.quality)).collect()),
             Entry::Item(CLIP_SOUND, "Play a sound when a clip is saved", s.clip_sound),
             Entry::Item(SEPARATE_MIC, "Keep the microphone as a separate track", s.separate_mic),
@@ -1563,9 +1573,15 @@ fn command(id: i32) {
             video::apply();
         }
         n if (CODEC..CODEC + video::CODECS.len() as i32).contains(&n) => {
-            store(|s| s.codec = (n - CODEC) as usize);
-            video::apply();
-            redraw_all();
+            let pick = (n - CODEC) as usize;
+            if video::codec_available(pick) {
+                store(|s| s.codec = pick);
+                video::apply();
+                redraw_all();
+            } else {
+                // Leave the choice on what really runs instead of showing a codec this PC cannot encode.
+                message(&format!("{} cannot be encoded on this PC. The choice stays H.264.", video::CODECS[pick]), MB_ICONINFORMATION);
+            }
         }
         n if (QUALITY..QUALITY + video::QUALITY.len() as i32).contains(&n) => {
             store(|s| s.quality = (n - QUALITY) as usize);
@@ -1597,6 +1613,8 @@ fn command(id: i32) {
             store(|s| s.separate_mic = !s.separate_mic);
             video::apply();
         }
+        CHECK_UPDATE => update::check(main),
+        AUTO_UPDATE => store(|s| s.auto_update = !s.auto_update),
         SHOW => show_window(),
         EXIT => {
             if may_discard() {
@@ -1647,6 +1665,20 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 _ => video::toggle_mute(),
             },
             video::WM_VIDEO => video::handle(*Box::from_raw(lp as *mut video::Message)),
+            WM_COPYDATA => {
+                // Another launch hands its file over. Read it before anything can block.
+                let data = &*(lp as *const COPYDATASTRUCT);
+                if data.dwData == 1 && !data.lpData.is_null() {
+                    let text = std::slice::from_raw_parts(data.lpData as *const u16, data.cbData as usize / 2);
+                    let path = PathBuf::from(String::from_utf16_lossy(text));
+                    open_path(&path);
+                }
+                return 1;
+            }
+            update::WM_UPDATE | update::WM_UPDATED => {
+                update::handle(msg, lp);
+                return 0;
+            }
             tray::WM_TRAY => match lp as u32 & 0xFFFF {
                 // Left click or a click on the notification.
                 WM_LBUTTONUP | 0x0405 => show_window(),
@@ -1842,14 +1874,17 @@ fn main() {
     let hidden = args.iter().any(|a| a == "--tray");
     let file = args.iter().find(|a| !a.starts_with("--")).map(PathBuf::from);
     unsafe {
-        // One instance owns the shortcut: a second launch just shows the first.
-        if file.is_none() {
-            let other = FindWindowW(wide("ScreenRust").as_ptr(), null());
-            if !other.is_null() {
-                PostMessageW(other, WM_COMMAND, SHOW as usize, 0);
-                SetForegroundWindow(other);
-                return;
+        // One instance owns the shortcut and the tray: a second launch hands over and stops.
+        let other = FindWindowW(wide("ScreenRust").as_ptr(), null());
+        if !other.is_null() {
+            if let Some(path) = &file {
+                let mut text: Vec<u16> = path.to_string_lossy().encode_utf16().collect();
+                let data = COPYDATASTRUCT { dwData: 1, cbData: (text.len() * 2) as u32, lpData: text.as_mut_ptr().cast() };
+                SendMessageW(other, WM_COPYDATA, 0, (&raw const data) as isize);
             }
+            PostMessageW(other, WM_COMMAND, SHOW as usize, 0);
+            SetForegroundWindow(other);
+            return;
         }
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32); // share and "Open with"
@@ -1907,6 +1942,10 @@ fn main() {
             message("The screenshot shortcut could not be set up. New snip still works.", MB_ICONWARNING);
         }
         library::migrate(); // files from earlier versions go into the new folders
+        video::check_codec(); // a saved codec this PC cannot encode would only lie in the menus
+        if settings.auto_update {
+            update::check(main);
+        }
         video::apply();
         SetTimer(main, 7, 1000, None); // the clip timer over the game
         SetTimer(main, 3, 3000, None); // watches for a fullscreen game when asked to

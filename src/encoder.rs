@@ -43,6 +43,27 @@ pub fn codec_of(kind: &IMFMediaType) -> Codec {
     }
 }
 
+/// Whether this PC can encode `codec` at all.
+pub fn available(codec: Codec) -> bool {
+    if media::startup().is_err() {
+        return false;
+    }
+    let hardware = transforms(
+        MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_HARDWARE, MFMediaType_Video, Some(MFVideoFormat_NV12),
+        codec.subtype(),
+    );
+    if !hardware.is_empty() {
+        return true;
+    }
+    // The processor encoder is the last resort, and only H.264 is sure to exist there.
+    codec == Codec::H264
+        && !transforms(
+            MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_SYNCMFT, MFMediaType_Video, Some(MFVideoFormat_NV12),
+            codec.subtype(),
+        )
+        .is_empty()
+}
+
 /// One compressed frame or block of sound. Cheap to clone: the bytes are shared.
 #[derive(Clone)]
 pub struct Packet {

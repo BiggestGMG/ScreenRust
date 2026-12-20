@@ -117,6 +117,13 @@ pub fn label(title: &str) -> String {
     words.chars().take(28).collect::<String>().trim_end_matches(['.', ' ']).to_string()
 }
 
+/// The string value of `key` in a JSON reply, without a JSON parser.
+pub fn json_value(body: &str, key: &str) -> Option<String> {
+    let start = body.find(&format!("\"{key}\":\""))? + key.len() + 4;
+    let rest = &body[start..];
+    Some(rest[..rest.find('"')?].to_string())
+}
+
 /// (game, the rest) of a file name like "Roblox - Clip_2026-..".
 pub fn split_name(stem: &str) -> (Option<&str>, &str) {
     match stem.split_once(" - ") {
@@ -272,6 +279,16 @@ mod tests {
         assert_eq!(over_limit(&clips, 200), Vec::<usize>::new());
         assert_eq!(over_limit(&clips, 100), [3]);
         assert_eq!(over_limit(&clips, 0), [3, 1]);
+    }
+
+    #[test]
+    fn json_values_are_read_without_a_parser() {
+        assert_eq!(json_value(r#"{"id":"abc123","name":"clip.mp4"}"#, "id"), Some("abc123".into()));
+        assert_eq!(
+            json_value(r#"{"attachments":[{"url":"https://cdn.discordapp.com/x.mp4"}]}"#, "url"),
+            Some("https://cdn.discordapp.com/x.mp4".into())
+        );
+        assert_eq!(json_value("nope", "id"), None);
     }
 
     #[test]
