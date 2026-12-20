@@ -1945,6 +1945,13 @@ fn main() {
             SetForegroundWindow(other);
             return;
         }
+        if hidden {
+            // Started at logon: the desktop, and with it the screen, may not be ready yet.
+            let began = std::time::Instant::now();
+            while FindWindowW(wide("Shell_TrayWnd").as_ptr(), null()).is_null() && began.elapsed().as_secs() < 120 {
+                std::thread::sleep(std::time::Duration::from_millis(250));
+            }
+        }
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32); // share and "Open with"
         dark_menus();

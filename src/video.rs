@@ -1808,7 +1808,8 @@ pub fn draw(a: &mut App, dc: HDC, area: RECT) {
         _ => None,
     };
     if let Some(status) = status {
-        let strip = line(area.bottom - px(28));
+        // The whole reserved strip, so no sliver of the grid shows under it.
+        let strip = RECT { top: area.bottom - px(28), bottom: area.bottom, ..area };
         ui::fill(dc, &strip, ui::BAR);
         ui::text(dc, &status, strip, ui::TEXT, DT_CENTER);
     }
