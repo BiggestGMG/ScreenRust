@@ -493,8 +493,31 @@ pub fn covers(monitor: &Monitor, r: &RECT) -> bool {
         && r.bottom >= monitor.top + monitor.height as i32
 }
 
+/// Whether a window rectangle covers at least `percent` of the monitor's area.
+/// A maximized window leaves the taskbar out, and a borderless game may too.
+pub fn covers_most(monitor: &Monitor, r: &RECT, percent: i64) -> bool {
+    let overlap = |a0: i32, a1: i32, b0: i32, b1: i32| (a1.min(b1) - a0.max(b0)).max(0) as i64;
+    let covered = overlap(r.left, r.right, monitor.left, monitor.left + monitor.width as i32)
+        * overlap(r.top, r.bottom, monitor.top, monitor.top + monitor.height as i32);
+    covered * 100 >= monitor.width as i64 * monitor.height as i64 * percent
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_maximized_window_counts_as_a_game_screen() {
+        use super::Monitor;
+        use windows::Win32::Foundation::RECT;
+        let area = Monitor { left: 0, top: 0, width: 1920, height: 1080, hz: 60 };
+        let full = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
+        let maximized = RECT { left: 0, top: 0, right: 1920, bottom: 1040 };
+        let windowed = RECT { left: 100, top: 100, right: 1380, bottom: 820 };
+        assert!(super::covers(&area, &full));
+        assert!(super::covers_most(&area, &maximized, 85));
+        assert!(!super::covers_most(&area, &windowed, 85));
+        assert!(super::covers_most(&area, &windowed, 40));
+    }
+
     #[test]
     fn letterbox_keeps_the_shape_and_centres() {
         assert_eq!(super::letterbox((1920, 1080), (1280, 720)), (0, 0, 1280, 720));

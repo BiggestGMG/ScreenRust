@@ -208,9 +208,12 @@ pub fn pick_target(window: isize, follow_game: bool) {
 }
 
 pub fn target_label() -> String {
-    let (follow, window) = app(|a| (a.settings.follow_game, a.video.window));
+    let (follow, window, game) = app(|a| (a.settings.follow_game, a.video.window, a.video.game));
     match (follow, window) {
-        (true, _) => "Current game".into(),
+        (true, _) => match game {
+            0 => "Current game".into(),
+            g => title(g).chars().take(14).collect(),
+        },
         (false, 0) => "Whole screen".into(),
         (false, w) => title(w).chars().take(14).collect(),
     }
@@ -221,10 +224,12 @@ fn replaying(a: &App) -> bool {
     a.settings.replay || a.video.auto
 }
 
-/// Programs that go fullscreen without being games.
-const NOT_GAMES: [&str; 13] = [
+/// Programs that go fullscreen or fill the screen without being games.
+const NOT_GAMES: &[&str] = &[
     "chrome", "firefox", "msedge", "librewolf", "brave", "opera", "explorer", "vlc", "mpc-hc64", "discord",
-    "powerpnt", "claude", "video.ui",
+    "powerpnt", "claude", "video.ui", "windowsterminal", "conhost", "cmd", "pwsh", "powershell", "code",
+    "notepad", "devenv", "idea64", "pycharm64", "sublime_text", "wezterm", "alacritty", "spotify", "teams",
+    "slack", "zoom",
 ];
 
 /// Whether an exe name could be a game at all.
@@ -271,12 +276,13 @@ fn game_in_front() -> Option<isize> {
         }
         let exe = process_name(front as isize)?;
         let mut frame: RECT = std::mem::zeroed();
-        // A maximized window leaves the taskbar showing, so it does not cover its monitor.
-        let fullscreen = GetWindowRect(front, &mut frame) != 0
-            && gpu::monitors().iter().any(|m| gpu::covers(m, &windows::Win32::Foundation::RECT {
+        // A maximized window leaves the taskbar showing, so allow a little less than all.
+        const GAME_SCREEN: i64 = 85;
+        let big = GetWindowRect(front, &mut frame) != 0
+            && gpu::monitors().iter().any(|m| gpu::covers_most(m, &windows::Win32::Foundation::RECT {
                 left: frame.left, top: frame.top, right: frame.right, bottom: frame.bottom,
-            }));
-        if looks_like_game(&exe, fullscreen) || library::usual_games().contains(&exe) {
+            }, GAME_SCREEN));
+        if looks_like_game(&exe, big) || library::usual_games().contains(&exe) {
             library::remember_game(&exe);
             return Some(front as isize);
         }
