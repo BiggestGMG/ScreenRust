@@ -916,9 +916,8 @@ fn next_job() {
 }
 
 /// Where the video plays: as large as fits above the timeline, in the video's own shape.
-pub fn screen_rect(area: RECT, dpi: i32, size: (u32, u32)) -> RECT {
+pub fn screen_rect(area: RECT, dpi: i32, size: (u32, u32), fullscreen: bool) -> RECT {
     let px = |v: i32| v * dpi / 96;
-    let fullscreen = crate::app(|a| a.fullscreen);
     let room = if fullscreen {
         ((area.right - area.left).max(px(40)), (area.bottom - area.top).max(px(40)))
     } else {
@@ -953,7 +952,7 @@ fn with_player(f: impl FnOnce(&mut Player)) {
 /// Keep the video surface in step with the window size.
 pub fn place_player() {
     let area = content_area();
-    let r = app(|a| a.video.trim.as_ref().map(|t| screen_rect(area, a.scale, t.size)));
+    let r = app(|a| a.video.trim.as_ref().map(|t| screen_rect(area, a.scale, t.size, a.fullscreen)));
     if let Some(r) = r {
         with_player(|p| p.place(r));
     }
@@ -967,7 +966,7 @@ pub fn open_trim() {
     }
     let area = content_area();
     let shape = media::startup().and_then(|()| media::size(&path)).unwrap_or((16, 9));
-    let r = app(|a| screen_rect(area, a.scale, shape));
+    let r = app(|a| screen_rect(area, a.scale, shape, a.fullscreen));
     let player = match Player::open(window(), &path, r) {
         Ok(p) => p,
         Err(e) => {
@@ -1491,8 +1490,8 @@ fn blit(dc: HDC, image: &Bitmap, r: RECT) {
 fn draw_trim(a: &App, t: &Trim, dc: HDC, area: RECT) {
     let px = |v: i32| v * a.scale / 96;
     let strip = timeline_rect(area, a.scale);
-    ui::fill(dc, &screen_rect(area, a.scale, t.size), 0xFF000000);
-    if crate::app(|a| a.fullscreen) {
+    ui::fill(dc, &screen_rect(area, a.scale, t.size, a.fullscreen), 0xFF000000);
+    if a.fullscreen {
         return; // watching only: no timeline
     }
     let full = (strip.right - strip.left) as f64;
@@ -1809,7 +1808,7 @@ mod tests {
         use super::screen_rect;
         let area = windows_sys::Win32::Foundation::RECT { left: 0, top: 54, right: 1000, bottom: 560 };
         for (w, h) in [(1280u32, 720u32), (360, 640), (1000, 1000), (2560, 1080)] {
-            let r = screen_rect(area, 96, (w, h));
+            let r = screen_rect(area, 96, (w, h), false);
             let (rw, rh) = ((r.right - r.left) as f64, (r.bottom - r.top) as f64);
             assert!((rw / rh - w as f64 / h as f64).abs() < 0.03, "{w}x{h} came out {rw}x{rh}");
             assert!(r.left >= 0 && r.right <= 1000 && r.top >= area.top && r.bottom <= area.bottom);
@@ -1820,9 +1819,7 @@ mod tests {
     fn fullscreen_uses_the_whole_area() {
         use super::screen_rect;
         let area = windows_sys::Win32::Foundation::RECT { left: 0, top: 0, right: 1000, bottom: 560 };
-        crate::app(|a| a.fullscreen = true);
-        let r = screen_rect(area, 96, (1280, 720));
-        crate::app(|a| a.fullscreen = false);
+        let r = screen_rect(area, 96, (1280, 720), true);
         let (w, h) = ((r.right - r.left) as f64, (r.bottom - r.top) as f64);
         assert!((w / h - 16.0 / 9.0).abs() < 0.03, "shape kept: {w}x{h}");
         assert_eq!((r.top + r.bottom) / 2, 280, "centered in the whole area");

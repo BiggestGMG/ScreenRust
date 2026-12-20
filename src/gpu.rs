@@ -485,14 +485,6 @@ impl Screen {
     }
 }
 
-/// Whether a window rectangle fills the whole monitor.
-pub fn covers(monitor: &Monitor, r: &RECT) -> bool {
-    r.left <= monitor.left
-        && r.top <= monitor.top
-        && r.right >= monitor.left + monitor.width as i32
-        && r.bottom >= monitor.top + monitor.height as i32
-}
-
 /// Whether a window rectangle covers at least `percent` of the monitor's area.
 /// A maximized window leaves the taskbar out, and a borderless game may too.
 pub fn covers_most(monitor: &Monitor, r: &RECT, percent: i64) -> bool {
@@ -512,7 +504,7 @@ mod tests {
         let full = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
         let maximized = RECT { left: 0, top: 0, right: 1920, bottom: 1040 };
         let windowed = RECT { left: 100, top: 100, right: 1380, bottom: 820 };
-        assert!(super::covers(&area, &full));
+        assert!(super::covers_most(&area, &full, 100));
         assert!(super::covers_most(&area, &maximized, 85));
         assert!(!super::covers_most(&area, &windowed, 85));
         assert!(super::covers_most(&area, &windowed, 40));

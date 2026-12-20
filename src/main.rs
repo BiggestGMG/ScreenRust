@@ -1825,6 +1825,19 @@ fn shortcut(msg: &MSG) -> bool {
 }
 
 fn main() {
+    // A crash leaves a note, since a windowed app has no console.
+    std::panic::set_hook(Box::new(|info| {
+        use std::io::Write;
+        let text = format!("{info}\n{}", std::backtrace::Backtrace::force_capture());
+        if let Some(dir) = std::env::var_os("APPDATA") {
+            let file = PathBuf::from(&dir).join("ScreenRust").join("crash.txt");
+            let _ = std::fs::create_dir_all(file.parent().unwrap_or(&file));
+            // Appended: an abort during unwinding must not hide the first panic.
+            if let Ok(mut log) = std::fs::OpenOptions::new().create(true).append(true).open(file) {
+                let _ = writeln!(log, "{text}\n-----------");
+            }
+        }
+    }));
     let args: Vec<String> = std::env::args().skip(1).collect();
     let hidden = args.iter().any(|a| a == "--tray");
     let file = args.iter().find(|a| !a.starts_with("--")).map(PathBuf::from);
