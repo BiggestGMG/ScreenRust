@@ -1,4 +1,5 @@
-//! The "iron and rust" theme: colors, pill buttons, the tool rail and its icons.
+//! The theme: warm graphite, cream text, one coral accent. Colors, rounded buttons,
+//! the tool rail and its icons.
 use crate::gfx::wide;
 use windows_sys::Win32::{
     Foundation::*, Graphics::Gdi::*, Graphics::GdiPlus::*, UI::Controls::*,
@@ -7,21 +8,21 @@ use windows_sys::Win32::{
 use std::{ptr::null, ptr::null_mut, sync::atomic::AtomicIsize, sync::atomic::Ordering::Relaxed};
 
 // Colors are 0xAARRGGBB.
-pub const CANVAS: u32 = 0xFF171311;
-pub const DOT: u32 = 0xFF2C241F;
-pub const BAR: u32 = 0xFF221C18;
-pub const LINE: u32 = 0xFF3B302A;
-pub const TEXT: u32 = 0xFFF6EFE9;
-pub const MUTED: u32 = 0xFFB5A79C;
+pub const CANVAS: u32 = 0xFF1F1E1D;
+pub const DOT: u32 = 0xFF2B2A27;
+pub const BAR: u32 = 0xFF262624;
+pub const LINE: u32 = 0xFF5A5750;
+pub const TEXT: u32 = 0xFFF5F4EF;
+pub const MUTED: u32 = 0xFFA6A099;
 pub const ACCENT: u32 = 0xFFD97757;
-const ON_ACCENT: u32 = 0xFF1E120D; // dark ink: white on this orange is hard to read
-const ACCENT_HOVER: u32 = 0xFFE58B6D;
-const ACCENT_DOWN: u32 = 0xFFC2654A;
-pub const BUTTON: u32 = 0xFF302722;
-pub const HOVER: u32 = 0xFF3D322B;
-const DOWN: u32 = 0xFF29211D;
-pub const SELECTED: u32 = 0xFF4A2C20;
-const DISABLED: u32 = 0xFF6F635B;
+const ON_ACCENT: u32 = 0xFF201510; // dark ink: white on this orange is hard to read
+const ACCENT_HOVER: u32 = 0xFFE2886B;
+const ACCENT_DOWN: u32 = 0xFFC5664A;
+pub const BUTTON: u32 = 0xFF33322E;
+pub const HOVER: u32 = 0xFF3E3D38;
+const DOWN: u32 = 0xFF2A2926;
+pub const SELECTED: u32 = 0xFF46302A;
+const DISABLED: u32 = 0xFF6E685F;
 
 #[derive(Clone, Copy)]
 pub enum Icon {
@@ -93,7 +94,7 @@ pub fn set_scale(dpi: i32) {
     SCALE.store(dpi as isize, Relaxed);
 }
 
-/// Body text at 14 logical pixels and rail captions at 11, rebuilt when the size changes.
+/// Body text at 13 logical pixels and captions at 11, rebuilt when the size changes.
 pub fn font(dpi: i32, small: bool) -> HFONT {
     let slot = small as usize;
     let mut font = FONTS[slot].load(Relaxed) as HFONT;
@@ -101,7 +102,7 @@ pub fn font(dpi: i32, small: bool) -> HFONT {
         if !font.is_null() {
             unsafe { DeleteObject(font) };
         }
-        font = make_font(dpi, if small { 11 } else { 14 });
+        font = make_font(dpi, if small { 11 } else { 13 });
         FONTS[slot].store(font as isize, Relaxed);
         FONT_DPI[slot].store(dpi as isize, Relaxed);
     }
@@ -120,6 +121,11 @@ fn text_with(dc: HDC, font: HFONT, s: &str, mut r: RECT, color: u32, align: u32)
 
 pub fn text(dc: HDC, s: &str, r: RECT, color: u32, align: u32) {
     text_with(dc, font(SCALE.load(Relaxed) as i32, false), s, r, color, align);
+}
+
+/// The caption size, for card details and status lines.
+pub fn small(dc: HDC, s: &str, r: RECT, color: u32, align: u32) {
+    text_with(dc, font(SCALE.load(Relaxed) as i32, true), s, r, color, align);
 }
 
 /// Anti-aliased rounded rectangle with an optional 1 px border.
@@ -257,13 +263,19 @@ pub fn button(dc: HDC, r: RECT, kind: Kind, label: &str, state: State, dpi: i32)
     let ink = match kind {
         _ if disabled => DISABLED,
         Kind::Primary => ON_ACCENT,
+        Kind::Tab(false) => MUTED,
         _ => TEXT,
     };
     let border = if focus { Some(TEXT) } else { border };
     let mid = ((r.top + r.bottom) / 2) as f32;
     fill(dc, &r, BAR);
     let g = graphics(dc);
-    let radius = if matches!(kind, Kind::Rail(..)) { 10.0 * k } else { (r.bottom - r.top) as f32 / 2.0 };
+    // Pills for chips and tabs, a soft rectangle for everything else.
+    let radius = match kind {
+        Kind::Rail(..) => 8.0 * k,
+        Kind::Tab(_) | Kind::Check(_) => (r.bottom - r.top) as f32 / 2.0,
+        _ => 7.0 * k,
+    };
     rounded_path(g, r, radius, back, border);
 
     let mut area = r;

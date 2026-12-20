@@ -41,8 +41,8 @@ pub fn check_codec() {
     }
 }
 const DISCORD_BYTES: u64 = 19_500_000; // the free limit is 20 MB
-const CARD: (i32, i32) = (192, 160); // logical card size
-const THUMB: (i32, i32) = (192, 108);
+const CARD: (i32, i32) = (168, 140); // logical card size
+const THUMB: (i32, i32) = (160, 90);
 const MAX_GIF_FRAMES: usize = 600; // keeps a long range from filling memory
 const RECORD_TIMER: usize = 2;
 pub const PLAY_TIMER: usize = 4;
@@ -1685,7 +1685,7 @@ fn draw_trim(a: &App, t: &Trim, dc: HDC, area: RECT) {
     }
     let full = (strip.right - strip.left) as f64;
     let x = |s: f64| strip.left + (s / t.length * full) as i32;
-    ui::fill(dc, &strip, ui::BAR);
+    ui::rounded(dc, strip, px(4) as f32, ui::BAR, Some(ui::LINE));
     for (i, frame) in t.frames.iter().enumerate() {
         let w = (strip.right - strip.left) / 8;
         let r = RECT { left: strip.left + i as i32 * w, right: strip.left + (i as i32 + 1) * w, ..strip };
@@ -1721,7 +1721,7 @@ fn draw_trim(a: &App, t: &Trim, dc: HDC, area: RECT) {
         n => format!("Keep {} to {}, {n} cut out  ({:.1} s of {:.1} s)", clock(t.from), clock(t.to), kept, t.length),
     };
     let line = RECT { top: strip.bottom + px(14), bottom: strip.bottom + px(38), ..area };
-    ui::text(dc, &text, line, ui::TEXT, DT_CENTER);
+    ui::small(dc, &text, line, ui::MUTED, DT_CENTER);
 }
 
 pub fn draw(a: &mut App, dc: HDC, area: RECT) {
@@ -1753,8 +1753,8 @@ pub fn draw(a: &mut App, dc: HDC, area: RECT) {
             }
             let chosen = a.video.selected.contains(&i);
             let back = if chosen { ui::SELECTED } else { ui::BAR };
-            ui::rounded(dc, r, px(10) as f32, back, Some(if chosen { ui::ACCENT } else { ui::LINE }));
-            let picture = RECT { left: r.left + px(4), top: r.top + px(4), right: r.right - px(4), bottom: r.top + px(THUMB.1) };
+            ui::rounded(dc, r, px(8) as f32, back, Some(if chosen { ui::ACCENT } else { ui::LINE }));
+            let picture = RECT { left: r.left + px(5), top: r.top + px(5), right: r.right - px(5), bottom: r.top + px(5) + px(THUMB.1) };
             ui::fill(dc, &picture, 0xFF000000);
             let thumb = a.video.thumbs.get(&clip.path);
             if let Some((Some(image), _)) = thumb {
@@ -1772,8 +1772,8 @@ pub fn draw(a: &mut App, dc: HDC, area: RECT) {
                 }
                 _ => name.to_string(),
             };
-            let text = |top: i32| RECT { left: r.left + px(10), right: r.right - px(10), top, bottom: top + px(20) };
-            ui::text(dc, &title, text(picture.bottom + px(6)), ui::TEXT, DT_LEFT);
+            let text = |top: i32, tall: i32| RECT { left: r.left + px(9), right: r.right - px(9), top, bottom: top + px(tall) };
+            ui::text(dc, &title, text(picture.bottom + px(4), 18), ui::TEXT, DT_LEFT);
             let about = thumb.map_or(0.0, |t| t.1);
             let size = match clip.bytes {
                 small @ 0..100_000 => format!("{} KB", small.div_ceil(1000)),
@@ -1785,11 +1785,11 @@ pub fn draw(a: &mut App, dc: HDC, area: RECT) {
             } else {
                 format!("{}   {size}", clock(about))
             };
-            ui::text(dc, &info, text(picture.bottom + px(26)), ui::MUTED, DT_LEFT);
+            ui::small(dc, &info, text(picture.bottom + px(22), 16), ui::MUTED, DT_LEFT);
             if clip.starred {
-                let tag = RECT { left: picture.right - px(66), right: picture.right - px(4), top: picture.top + px(4), bottom: picture.top + px(24) };
-                ui::rounded(dc, tag, px(10) as f32, ui::ACCENT, None);
-                ui::text(dc, "Starred", tag, ui::CANVAS, DT_CENTER);
+                let tag = RECT { left: picture.right - px(42), right: picture.right - px(4), top: picture.top + px(4), bottom: picture.top + px(20) };
+                ui::rounded(dc, tag, px(9) as f32, ui::ACCENT, None);
+                ui::small(dc, "Star", tag, ui::CANVAS, DT_CENTER);
             }
         }
     }
@@ -1811,7 +1811,7 @@ pub fn draw(a: &mut App, dc: HDC, area: RECT) {
         // The whole reserved strip, so no sliver of the grid shows under it.
         let strip = RECT { top: area.bottom - px(28), bottom: area.bottom, ..area };
         ui::fill(dc, &strip, ui::BAR);
-        ui::text(dc, &status, strip, ui::TEXT, DT_CENTER);
+        ui::small(dc, &status, strip, ui::MUTED, DT_CENTER);
     }
 }
 

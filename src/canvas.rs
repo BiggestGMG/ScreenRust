@@ -399,13 +399,11 @@ fn compose_into(a: &mut App, client: RECT, clip: RECT, back: &Bitmap) {
                 draw_guide(mem, g, r, d.crop, k);
             }
         }
-        // Bars go on top so a zoomed image never covers them.
+        // Bars go on top so a zoomed image never covers them. Their shade alone
+        // separates them from the canvas; no hard dividers.
         ui::fill(mem, &RECT { bottom: area.top, ..client }, ui::BAR);
         ui::fill(mem, &RECT { top: area.bottom, ..client }, ui::BAR);
         ui::fill(mem, &RECT { right: area.left, top: area.top, bottom: area.bottom, left: 0 }, ui::BAR);
-        ui::fill(mem, &RECT { top: area.top - 1, bottom: area.top, ..client }, ui::LINE);
-        ui::fill(mem, &RECT { top: area.bottom, bottom: area.bottom + 1, ..client }, ui::LINE);
-        ui::fill(mem, &RECT { left: area.left - 1, right: area.left, top: area.top, bottom: area.bottom }, ui::LINE);
 
         let mid = (area.top + area.bottom) / 2;
         let line = |y| RECT { top: y, bottom: y + unit, ..area };
@@ -429,7 +427,7 @@ fn compose_into(a: &mut App, client: RECT, clip: RECT, back: &Bitmap) {
             } else {
                 "Auto-save is off. Esc cancels a snip."
             };
-            ui::text(mem, hint, line(mid + 2), ui::MUTED, DT_CENTER);
+            ui::small(mem, hint, line(mid + 2), ui::MUTED, DT_CENTER);
         }
     });
 }

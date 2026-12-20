@@ -2059,7 +2059,8 @@ mod preview {
                         AUTOCOPY => "Auto-copy", AUTOSAVE => "Auto-save", UNDO => "Undo", REDO => "Redo",
                         ZOOM_OUT => "-", ZOOM => "Fit", ZOOM_IN => "+", PEN => "Pen", PENCIL => "Pencil",
                         HIGHLIGHT => "Marker", ERASER => "Eraser", SHAPES => "Shapes", COLOR => "Red",
-                        SIZE => "4 px", GUIDES => "Guides", _ => "Crop",
+                        SIZE => "4 px", GUIDES => "Guides",
+                        SEARCH => "Search", SORT => "Newest", VOLUME => "100%", SPEED => "1x", STEP => "Step", GIF => "GIF", CAPTION => "Caption", _ => "Crop",
                     }
     }
 

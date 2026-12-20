@@ -14,47 +14,47 @@ struct Bar {
 }
 
 const HEADER: Bar = Bar {
-    left: &[(TAB_SHOTS, 96), (TAB_VIDEO, 70), (0, 8), (NEW, 100), (0, 4), (MODE, 128), (DELAY, 118)],
-    right: &[(GALLERY, 80), (OPEN, 62), (SAVE, 78), (COPY, 62), (SHARE, 66), (MORE, 64)],
+    left: &[(TAB_SHOTS, 88), (TAB_VIDEO, 64), (0, 10), (NEW, 96), (0, 4), (MODE, 120), (DELAY, 108)],
+    right: &[(GALLERY, 76), (OPEN, 58), (SAVE, 72), (COPY, 58), (SHARE, 62), (MORE, 60)],
     drop: &[SHARE, OPEN, SAVE, COPY, DELAY, MODE],
 };
 const GALLERY_HEADER: Bar = Bar {
-    left: &[(TAB_SHOTS, 96), (TAB_VIDEO, 70), (0, 8), (NEW, 100)],
-    right: &[(GALLERY, 80), (MORE, 64)],
+    left: &[(TAB_SHOTS, 88), (TAB_VIDEO, 64), (0, 10), (NEW, 96)],
+    right: &[(GALLERY, 76), (MORE, 60)],
     drop: &[],
 };
 const GALLERY_FOOTER: Bar = Bar {
-    left: &[(SEARCH, 96), (SORT, 104)],
-    right: &[(PLAY, 66), (COPY_FILE, 86), (STAR, 64), (RENAME, 76), (UPLOAD, 72), (DELETE, 70), (VIDEO_FOLDER, 100)],
+    left: &[(SEARCH, 88), (SORT, 96)],
+    right: &[(PLAY, 60), (COPY_FILE, 80), (STAR, 56), (RENAME, 70), (UPLOAD, 66), (DELETE, 64), (VIDEO_FOLDER, 92)],
     drop: &[VIDEO_FOLDER, RENAME, UPLOAD, SORT, SEARCH],
 };
 const FOOTER: Bar = Bar {
-    left: &[(AUTOCOPY, 118), (AUTOSAVE, 118)],
-    right: &[(UNDO, 60), (REDO, 60), (0, 6), (ZOOM_OUT, 30), (ZOOM, 60), (ZOOM_IN, 30)],
+    left: &[(AUTOCOPY, 108), (AUTOSAVE, 108)],
+    right: &[(UNDO, 54), (REDO, 54), (0, 6), (ZOOM_OUT, 28), (ZOOM, 54), (ZOOM_IN, 28)],
     drop: &[ZOOM_OUT, ZOOM_IN, ZOOM, REDO, UNDO, AUTOSAVE, AUTOCOPY],
 };
 const VIDEO_HEADER: Bar = Bar {
     left: &[
-        (TAB_SHOTS, 96), (TAB_VIDEO, 70), (0, 8), (REC, 108), (REPLAY, 92), (0, 4), (TARGET, 140), (LENGTH, 122),
-        (RESOLUTION, 92), (RATE, 92), (FILTER, 124),
+        (TAB_SHOTS, 88), (TAB_VIDEO, 64), (0, 10), (REC, 96), (REPLAY, 84), (0, 4), (TARGET, 132), (LENGTH, 112),
+        (RESOLUTION, 84), (RATE, 84), (FILTER, 116),
     ],
-    right: &[(MORE, 64)],
+    right: &[(MORE, 60)],
     drop: &[FILTER, RATE, RESOLUTION, LENGTH, TARGET],
 };
 const VIDEO_FOOTER: Bar = Bar {
-    left: &[(SOUND, 92), (MIC, 76), (0, 8), (SEARCH, 96), (SORT, 104)],
+    left: &[(SOUND, 84), (MIC, 68), (0, 8), (SEARCH, 88), (SORT, 96)],
     right: &[
-        (PLAY, 66), (COPY_FILE, 86), (STAR, 64), (RENAME, 76), (MERGE, 76), (COMPRESS, 104), (UPLOAD, 72), (DELETE, 70),
-        (VIDEO_FOLDER, 100),
+        (PLAY, 60), (COPY_FILE, 80), (STAR, 56), (RENAME, 70), (MERGE, 68), (COMPRESS, 92), (UPLOAD, 66), (DELETE, 64),
+        (VIDEO_FOLDER, 92),
     ],
     drop: &[VIDEO_FOLDER, RENAME, MERGE, UPLOAD, COMPRESS, STAR, COPY_FILE, MIC, SOUND, SORT, SEARCH],
 };
 const TRIM_FOOTER: Bar = Bar {
     left: &[
-        (TRIM_CANCEL, 80), (PLAY_PAUSE, 80), (TRIM_CUT, 90), (TRIM_UNDO, 90), (VOLUME, 76), (SPEED, 60), (STEP, 60),
-        (GIF, 60), (CAPTION, 84),
+        (TRIM_CANCEL, 72), (PLAY_PAUSE, 72), (TRIM_CUT, 82), (TRIM_UNDO, 82), (VOLUME, 68), (SPEED, 52), (STEP, 52),
+        (GIF, 52), (CAPTION, 76),
     ],
-    right: &[(TRIM_SAVE, 140)],
+    right: &[(TRIM_SAVE, 128)],
     drop: &[STEP, SPEED, VOLUME, GIF, CAPTION],
 };
 pub const TOOLS: [i32; 9] = [PEN, PENCIL, HIGHLIGHT, ERASER, SHAPES, COLOR, SIZE, GUIDES, CROP];
@@ -168,16 +168,16 @@ pub fn compute(client: RECT, dpi: i32, page: Page) -> Layout {
     let mut layout = Layout::default();
     let (top, top_rows) = fit(header, client.right, dpi, &mut layout.hidden);
     let (bottom, bottom_rows) = fit(footer, client.right, dpi, &mut layout.hidden);
-    let row = px(40);
-    layout.top = top_rows * row + px(14);
-    layout.bottom = bottom_rows * row + px(8);
+    let row = px(36);
+    layout.top = top_rows * row + px(10);
+    layout.bottom = bottom_rows * row + px(6);
     for (id, r, x, w) in top {
-        let y = px(10) + r * row;
-        layout.buttons.push((id, RECT { left: x, top: y, right: x + w, bottom: y + px(34) }));
+        let y = px(8) + r * row;
+        layout.buttons.push((id, RECT { left: x, top: y, right: x + w, bottom: y + px(30) }));
     }
     for (id, r, x, w) in bottom {
-        let y = client.bottom - layout.bottom + px(8) + r * row;
-        layout.buttons.push((id, RECT { left: x, top: y, right: x + w, bottom: y + px(32) }));
+        let y = client.bottom - layout.bottom + px(4) + r * row;
+        layout.buttons.push((id, RECT { left: x, top: y, right: x + w, bottom: y + px(28) }));
     }
     if page == Page::Shots {
         rail(&mut layout, client, dpi);
@@ -244,7 +244,7 @@ mod tests {
         for page in [Page::Shots, Page::Video, Page::Trim, Page::Gallery] {
             let layout = compute(client, 96, page);
             assert!(layout.hidden.is_empty());
-            assert_eq!(layout.top, 54);
+            assert_eq!(layout.top, 46);
         }
     }
 }
