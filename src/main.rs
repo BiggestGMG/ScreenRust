@@ -154,6 +154,8 @@ const VOLUME: i32 = 247;
 const SPEED: i32 = 248;
 const STEP: i32 = 249;
 const COUNTDOWN: i32 = 250;
+const TRIM_SOUND: i32 = 252;
+const MUTE_CLIP: i32 = 253;
 
 pub struct App {
     pub settings: Settings,
@@ -730,6 +732,11 @@ fn label(id: i32) -> String {
         },
         SOUND => "Sound".into(),
         MIC => "Mic".into(),
+        TRIM_SOUND => match a.video.trim.as_ref().is_some_and(|t| t.sound) {
+            true => "Sound".into(),
+            false => "No sound".into(),
+        },
+        MUTE_CLIP => "Mute".into(),
         PLAY => if a.video.gallery { "Edit".into() } else { "Watch".into() },
         RENAME => "Rename".into(),
         MERGE => "Merge".into(),
@@ -812,7 +819,7 @@ pub fn redraw_button(id: i32) {
 /// A clip was picked: only the buttons that act on it can look different.
 pub fn selection_changed() {
     update_enabled();
-    [PLAY, COPY_FILE, STAR, RENAME, MERGE, COMPRESS, UPLOAD, DELETE].into_iter().for_each(redraw_button);
+    [PLAY, COPY_FILE, STAR, RENAME, MERGE, MUTE_CLIP, COMPRESS, UPLOAD, DELETE].into_iter().for_each(redraw_button);
 }
 
 pub fn redraw_all() {
@@ -846,7 +853,7 @@ fn update_enabled() {
         .map(|id| (id, count == 1))
         .into_iter()
         .chain([(MERGE, count > 1 && !gallery)])
-        .chain([COPY_FILE, STAR, COMPRESS, DELETE, UPLOAD].map(|id| (id, count > 0)));
+        .chain([COPY_FILE, STAR, MUTE_CLIP, COMPRESS, DELETE, UPLOAD].map(|id| (id, count > 0)));
     for (id, on) in states.chain(video) {
         unsafe { EnableWindow(GetDlgItem(main, id), BOOL::from(on)) };
     }
@@ -865,6 +872,7 @@ fn kind(a: &App, id: i32) -> ui::Kind {
         REPLAY => ui::Kind::Check(a.settings.replay),
         SOUND => ui::Kind::Check(a.settings.sound),
         MIC => ui::Kind::Check(a.settings.mic),
+        TRIM_SOUND => ui::Kind::Check(a.video.trim.as_ref().is_some_and(|t| t.sound)),
         TARGET | FILTER | LENGTH | RESOLUTION | RATE => ui::Kind::Chooser,
         AUTOCOPY => ui::Kind::Check(a.settings.copy),
         AUTOSAVE => ui::Kind::Check(a.settings.save),
@@ -1381,6 +1389,8 @@ fn command(id: i32) {
         TRIM_SAVE => video::save_trim(),
         TRIM_CUT => video::cut_out(),
         TRIM_UNDO => video::undo_cut(),
+        TRIM_SOUND => video::toggle_trim_sound(),
+        MUTE_CLIP => video::mute_clip(),
         GIF => video::export_gif(),
         CAPTION => video::caption_menu(),
         VOLUME => video::cycle_volume(),
@@ -1699,7 +1709,7 @@ fn command(id: i32) {
             video::apply();
         }
         COUNTDOWN => store(|s| s.countdown = !s.countdown),
-        CHECK_UPDATE => update::check(main),
+        CHECK_UPDATE => update::check(main, true),
         AUTO_UPDATE => store(|s| s.auto_update = !s.auto_update),
         SHOW => show_window(),
         EXIT => {
@@ -2054,7 +2064,7 @@ fn main() {
         library::migrate(); // files from earlier versions go into the new folders
         video::check_codec(); // a saved codec this PC cannot encode would only lie in the menus
         if settings.auto_update {
-            update::check(main);
+            update::check(main, false);
         }
         video::apply();
         SetTimer(main, 7, 1000, None); // the clip timer over the game
@@ -2097,6 +2107,7 @@ mod preview {
                         TAB_SHOTS => "Screenshot", TAB_VIDEO => "Video", REC => "Record", REPLAY => "Replay",
                         LENGTH => "Clip 30 s", RESOLUTION => "720p", RATE => "30 fps", SOUND => "Sound", MIC => "Mic", PLAY => "Watch", GALLERY => "Gallery", TARGET => "Whole screen", FILTER => "All games", RENAME => "Rename", MERGE => "Merge",
                         COPY_FILE => "Copy file", STAR => "Star", COMPRESS => "Compress", UPLOAD => "Upload",
+                        MUTE_CLIP => "Mute",
                         DELETE => "Delete", VIDEO_FOLDER => "Open folder",
                         NEW => "New snip", MODE => "Rectangle", DELAY => "No delay", OPEN => "Open",
                         SAVE => "Save as", COPY => "Copy", SHARE => "Share", MORE => "More",

@@ -3,7 +3,8 @@ use crate::library;
 use std::path::{Path, PathBuf};
 use windows_sys::Win32::{Foundation::*, UI::WindowsAndMessaging::*};
 
-/// Posted with a found release: lParam owns a `Box<Option<(version, url)>>`.
+/// Posted with a found release: lParam owns a `Box<(bool, Result<(version, url), error>)>`.
+/// The bool is true for a check the user asked for, which reports its outcome.
 pub const WM_UPDATE: u32 = WM_APP + 8;
 /// Posted when the new exe is downloaded: lParam owns a `Box<Result<PathBuf, String>>`.
 pub const WM_UPDATED: u32 = WM_APP + 9;
@@ -54,20 +55,22 @@ fn curl(args: &[&str]) -> Result<String, String> {
 }
 
 /// Look for a newer release in the background. The answer arrives as WM_UPDATE.
-pub fn check(main: HWND) {
+pub fn check(main: HWND, manual: bool) {
     let target = main as isize;
     std::thread::spawn(move || {
-        let found = curl(&["--header", "User-Agent: ScreenRust", API]).ok().and_then(|body| {
-            let version = library::json_value(&body, "tag_name")?;
+        let found = curl(&["--header", "User-Agent: ScreenRust", API]).and_then(|body| {
+            let version = library::json_value(&body, "tag_name")
+                .ok_or_else(|| "the release has no version".to_string())?;
             let url = body
                 .split("\"browser_download_url\":\"")
                 .skip(1)
                 .filter_map(|rest| rest.split('"').next())
-                .find(|u| u.to_ascii_lowercase().ends_with(".exe"))?
+                .find(|u| u.to_ascii_lowercase().ends_with(".exe"))
+                .ok_or_else(|| "the release has no exe to download".to_string())?
                 .to_string();
-            Some((version, url))
+            Ok((version, url))
         });
-        post(target, WM_UPDATE, found);
+        post(target, WM_UPDATE, (manual, found));
     });
 }
 
@@ -90,13 +93,19 @@ fn download(main: HWND, url: String) {
 /// The running exe cannot be replaced, so a short script waits for the exit,
 /// copies the new file over it, and starts it again.
 fn install(new: &Path) {
+    // The restart must not throw away unsaved work; a cancelled question keeps the old version.
+    if !crate::may_discard() {
+        return;
+    }
     let Ok(exe) = std::env::current_exe() else {
         crate::message("Could not find where ScreenRust runs from.", MB_ICONWARNING);
         return;
     };
     let script = new.parent().unwrap_or(Path::new(".")).join("restart.cmd");
+    // The old exe stays locked until the process is gone, so retry the copy instead of
+    // trusting one fixed wait. Ten tries is about twenty seconds.
     let text = format!(
-        "@echo off\r\nping -n 4 127.0.0.1 >nul\r\ncopy /y \"{}\" \"{}\" >nul\r\nstart \"\" \"{}\"\r\ndel \"%~f0\"\r\n",
+        "@echo off\r\nset tries=0\r\n:retry\r\nping -n 3 127.0.0.1 >nul\r\ncopy /y \"{}\" \"{}\" >nul 2>&1\r\nif not errorlevel 1 goto start\r\nset /a tries+=1\r\nif %tries% lss 10 goto retry\r\n:start\r\nstart \"\" \"{}\"\r\n(goto) 2>nul & del \"%~f0\"\r\n",
         new.display(),
         exe.display(),
         exe.display()
@@ -121,16 +130,24 @@ fn install(new: &Path) {
 /// The answers to the two background steps.
 pub fn handle(message: u32, lp: LPARAM) {
     if message == WM_UPDATE {
-        let found = unsafe { *Box::from_raw(lp as *mut Option<(String, String)>) };
-        let Some((version, url)) = found else { return };
-        if !newer(&version, VERSION) {
-            return;
-        }
-        let text = format!(
-            "ScreenRust {version} is available. You have {VERSION}.\n\nDownload and install it now? ScreenRust will restart."
-        );
-        if crate::message(&text, MB_YESNO | MB_ICONQUESTION) == IDYES {
-            download(crate::window(), url);
+        let (manual, found) = unsafe { *Box::from_raw(lp as *mut (bool, Result<(String, String), String>)) };
+        match found {
+            Ok((version, url)) if newer(&version, VERSION) => {
+                let text = format!(
+                    "ScreenRust {version} is available. You have {VERSION}.\n\nDownload and install it now? ScreenRust will restart."
+                );
+                if crate::message(&text, MB_YESNO | MB_ICONQUESTION) == IDYES {
+                    download(crate::window(), url);
+                }
+            }
+            Ok(_) if manual => {
+                crate::message(&format!("ScreenRust {VERSION} is the latest version."), MB_ICONINFORMATION);
+            }
+            Ok(_) => {}
+            Err(e) if manual => {
+                crate::message(&format!("Could not check for updates: {e}"), MB_ICONWARNING);
+            }
+            Err(_) => {}
         }
     } else {
         let result = unsafe { *Box::from_raw(lp as *mut Result<PathBuf, String>) };

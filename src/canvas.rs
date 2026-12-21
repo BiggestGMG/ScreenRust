@@ -9,9 +9,9 @@ use windows_sys::Win32::{
 
 /// The part of the window the image or clip list lives in.
 pub fn area(client: RECT, a: &App) -> RECT {
-    // The Video page has no tool rail.
-    let left = if a.library() { 0 } else { a.layout.rail };
-    RECT { left, top: a.layout.top, right: client.right, bottom: client.bottom - a.layout.bottom }
+    // The Video page has a rail on each side; the Gallery and the editor have at most one.
+    let (left, right) = if a.library() { (a.layout.rail, a.layout.rail_right) } else { (a.layout.rail, 0) };
+    RECT { left, top: a.layout.top, right: client.right - right, bottom: client.bottom - a.layout.bottom }
 }
 
 #[derive(Clone, Copy)]
@@ -404,6 +404,7 @@ fn compose_into(a: &mut App, client: RECT, clip: RECT, back: &Bitmap) {
         ui::fill(mem, &RECT { bottom: area.top, ..client }, ui::BAR);
         ui::fill(mem, &RECT { top: area.bottom, ..client }, ui::BAR);
         ui::fill(mem, &RECT { right: area.left, top: area.top, bottom: area.bottom, left: 0 }, ui::BAR);
+        ui::fill(mem, &RECT { left: area.right, top: area.top, bottom: area.bottom, right: client.right }, ui::BAR);
 
         let mid = (area.top + area.bottom) / 2;
         let line = |y| RECT { top: y, bottom: y + unit, ..area };

@@ -41,23 +41,19 @@ const VIDEO_HEADER: Bar = Bar {
     right: &[(MORE, 60)],
     drop: &[FILTER, RATE, RESOLUTION, LENGTH, TARGET],
 };
-const VIDEO_FOOTER: Bar = Bar {
-    left: &[(SOUND, 84), (MIC, 68), (0, 8), (SEARCH, 88), (SORT, 96)],
-    right: &[
-        (PLAY, 60), (COPY_FILE, 80), (STAR, 56), (RENAME, 70), (MERGE, 68), (COMPRESS, 92), (UPLOAD, 66), (DELETE, 64),
-        (VIDEO_FOLDER, 92),
-    ],
-    drop: &[VIDEO_FOLDER, RENAME, MERGE, UPLOAD, COMPRESS, STAR, COPY_FILE, MIC, SOUND, SORT, SEARCH],
-};
+const VIDEO_FOOTER: Bar = Bar { left: &[], right: &[], drop: &[] };
 const TRIM_FOOTER: Bar = Bar {
     left: &[
-        (TRIM_CANCEL, 72), (PLAY_PAUSE, 72), (TRIM_CUT, 82), (TRIM_UNDO, 82), (VOLUME, 68), (SPEED, 52), (STEP, 52),
-        (GIF, 52), (CAPTION, 76),
+        (TRIM_CANCEL, 72), (PLAY_PAUSE, 72), (TRIM_CUT, 82), (TRIM_UNDO, 82), (TRIM_SOUND, 84), (VOLUME, 68),
+        (SPEED, 52), (STEP, 52), (GIF, 52), (CAPTION, 76),
     ],
     right: &[(TRIM_SAVE, 128)],
-    drop: &[STEP, SPEED, VOLUME, GIF, CAPTION],
+    drop: &[STEP, SPEED, VOLUME, GIF, CAPTION, TRIM_SOUND],
 };
 pub const TOOLS: [i32; 9] = [PEN, PENCIL, HIGHLIGHT, ERASER, SHAPES, COLOR, SIZE, GUIDES, CROP];
+/// The Video page's two side rails: what acts on the chosen clips, and the grid's settings.
+const VIDEO_ACTIONS: [i32; 10] = [PLAY, COPY_FILE, STAR, RENAME, MERGE, MUTE_CLIP, COMPRESS, UPLOAD, DELETE, VIDEO_FOLDER];
+const VIDEO_SETTINGS: [i32; 4] = [SOUND, MIC, SEARCH, SORT];
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Page {
@@ -74,6 +70,8 @@ pub struct Layout {
     pub top: i32,
     pub bottom: i32,
     pub rail: i32,
+    /// Width of the right-hand rail, when a page has one.
+    pub rail_right: i32,
     /// Buttons that did not fit; More offers them.
     pub hidden: Vec<i32>,
 }
@@ -93,6 +91,8 @@ pub fn all_buttons() -> impl Iterator<Item = i32> {
         .flat_map(|b| b.left.iter().chain(b.right).map(|c| c.0))
         .filter(|&id| id != 0)
         .chain(TOOLS)
+        .chain(VIDEO_ACTIONS)
+        .chain(VIDEO_SETTINGS)
         .collect();
     ids.sort_unstable();
     ids.dedup();
@@ -181,8 +181,35 @@ pub fn compute(client: RECT, dpi: i32, page: Page) -> Layout {
     }
     if page == Page::Shots {
         rail(&mut layout, client, dpi);
+    } else if page == Page::Video {
+        let left = text_rail(&mut layout, client, dpi, &VIDEO_ACTIONS, false);
+        let right = text_rail(&mut layout, client, dpi, &VIDEO_SETTINGS, true);
+        layout.rail = left;
+        layout.rail_right = right;
     }
     layout
+}
+
+/// A vertical column of text buttons down one side of the Video page.
+/// Returns the width it takes, margins included.
+fn text_rail(layout: &mut Layout, client: RECT, dpi: i32, ids: &[i32], right: bool) -> i32 {
+    let px = |v: i32| v * dpi / 96;
+    let avail = client.bottom - layout.top - layout.bottom - px(8);
+    let count = ids.len().max(1) as i32;
+    // Shorter rows on a short window, so every button stays.
+    let step = (avail / count).clamp(px(22), px(44));
+    let fits = (avail / step).max(1) as usize; // the rest go into More
+    let width = px(96);
+    let x = if right { client.right - width - px(6) } else { px(6) };
+    for (i, &id) in ids.iter().enumerate() {
+        if i >= fits {
+            layout.hidden.push(id);
+            continue;
+        }
+        let y = layout.top + px(8) + i as i32 * step;
+        layout.buttons.push((id, RECT { left: x, top: y, right: x + width, bottom: y + step - px(2).min(step / 6) }));
+    }
+    width + px(10)
 }
 
 /// Full buttons with captions if they fit, else icons in one column, else icons in two.
@@ -232,6 +259,22 @@ mod tests {
                     }
                     for keep in [MORE, TAB_SHOTS, TAB_VIDEO] {
                         assert!(all.buttons.iter().any(|b| b.0 == keep));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn video_rails_fit_at_every_interface_size() {
+        // The interface size multiplies the Windows scale, and the window minimum does not grow with it.
+        for scale in [96, 120, 144, 168, 192] {
+            for (w, h) in [(584, 380), (900, 600), (1400, 800)] {
+                let client = RECT { left: 0, top: 0, right: w, bottom: h };
+                let all = compute(client, scale, Page::Video);
+                for id in VIDEO_ACTIONS.iter().chain(&VIDEO_SETTINGS) {
+                    if let Some((_, r)) = all.buttons.iter().find(|b| b.0 == *id) {
+                        assert!(r.top >= 0 && r.bottom <= client.bottom, "button {id} off a {w}x{h} window at {scale}");
                     }
                 }
             }

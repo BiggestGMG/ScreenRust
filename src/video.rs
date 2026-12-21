@@ -84,6 +84,7 @@ pub struct Trim {
     fps: f64,           // the video's own speed, for frame steps
     cuts: Vec<(f64, f64)>, // parts to leave out, inside from..to
     pub captions: Vec<Caption>,
+    pub sound: bool, // the saved file keeps the sound
 }
 
 #[derive(Default)]
@@ -985,7 +986,7 @@ fn enforce_limit() {
 
 fn export(
     label: &'static str, input: PathBuf, tag: &str, ranges: Vec<(f64, f64)>, target: media::Target,
-    captions: Vec<(String, f64, f64, usize)>,
+    captions: Vec<(String, f64, f64, usize)>, sound: bool,
 ) {
     let mut name = input.file_stem().unwrap_or_default().to_os_string();
     name.push(format!("_{tag}.mp4"));
@@ -1003,9 +1004,9 @@ fn export(
         let result = media::startup()
             .and_then(|()| {
                 if captions.is_empty() {
-                    media::export_ranges(&input, &out, &ranges, target)
+                    media::export_ranges(&input, &out, &ranges, target, sound)
                 } else {
-                    media::export_captions(&input, &out, &ranges, &captions)
+                    media::export_captions(&input, &out, &ranges, &captions, sound)
                 }
             })
             .map_err(|e| e.message())
@@ -1050,7 +1051,7 @@ fn next_job() {
         ("small", media::Target::Quality(45, 720)),
         ("hevc", media::Target::Hevc(60)),
     ][level.min(3)];
-    export("Compressing...", path, tag, vec![(0.0, seconds)], target, Vec::new());
+    export("Compressing...", path, tag, vec![(0.0, seconds)], target, Vec::new(), true);
 }
 
 /// Where the video plays: as large as fits above the timeline, in the video's own shape.
@@ -1116,10 +1117,13 @@ pub fn open_trim() {
     let (volume, speed) = app(|a| (a.volume, a.speed));
     player.volume(volume);
     player.speed(speed);
+    // Outside the app() borrow: opening the file is a COM call that can dispatch messages.
+    let sound = media::has_audio(&path);
     app(|a| {
         a.video.trim = Some(Trim {
             path: path.clone(), length, from: 0.0, to: length,
             frames: Vec::new(), player: Some(player), at: 0.0, drag: None, size: shape, fps, cuts: Vec::new(), captions: Vec::new(),
+            sound,
         })
     });
     background(move || {
@@ -1132,6 +1136,8 @@ pub fn open_trim() {
     unsafe { SetTimer(window(), PLAY_TIMER, 100, None) };
     with_player(Player::play);
     crate::layout();
+    // The player was sized on the Video page; the Trim page has no rails.
+    place_player();
     crate::redraw_all();
 }
 
@@ -1330,12 +1336,13 @@ pub fn caption_menu() {
 }
 
 pub fn save_trim() {
-    let Some((path, ranges, captions)) = app(|a| {
+    let Some((path, ranges, captions, sound)) = app(|a| {
         a.video.trim.as_ref().map(|t| {
             (
                 t.path.clone(),
                 keeps(t.from, t.to, &t.cuts),
                 t.captions.iter().map(|c| (c.text.clone(), c.from, c.to, c.position)).collect(),
+                t.sound,
             )
         })
     }) else {
@@ -1346,7 +1353,79 @@ pub fn save_trim() {
         return;
     }
     close_trim();
-    export("Trimming...", path, "trimmed", ranges, media::Target::Same, captions);
+    export("Trimming...", path, "trimmed", ranges, media::Target::Same, captions, sound);
+}
+
+/// Keep or drop the sound of the file that Save trimmed writes.
+pub fn toggle_trim_sound() {
+    app(|a| {
+        if let Some(t) = &mut a.video.trim {
+            t.sound = !t.sound;
+        }
+    });
+    crate::redraw_button(crate::TRIM_SOUND);
+}
+
+/// Remove the sound from the selected clips, as copies or over the originals.
+pub fn mute_clip() {
+    let chosen = chosen_all();
+    if chosen.is_empty() {
+        return;
+    }
+    let entries = [
+        crate::item(1, "Save copies without sound", false),
+        crate::item(2, "Replace them without sound", false),
+    ];
+    let replace = match crate::menu(Some(crate::MUTE_CLIP), &entries) {
+        1 => false,
+        2 => true,
+        _ => return,
+    };
+    if replace
+        && crate::message(
+            "Replace the selected clips without sound? The originals are overwritten.",
+            MB_YESNO | MB_ICONWARNING,
+        ) != IDYES
+    {
+        return;
+    }
+    app(|a| a.video.busy = Some(if replace { "Removing the sound..." } else { "Saving muted copies..." }));
+    crate::redraw_all();
+    background(move || {
+        let result = (|| -> Result<PathBuf, String> {
+            media::startup().map_err(|e| e.message())?;
+            let mut last = None;
+            for (path, ..) in &chosen {
+                if replace {
+                    let temp = path.with_extension("mute.mp4");
+                    if let Err(e) = media::strip_audio(path, &temp) {
+                        let _ = std::fs::remove_file(&temp);
+                        return Err(e.message());
+                    }
+                    if let Err(e) = std::fs::rename(&temp, path) {
+                        let _ = std::fs::remove_file(&temp);
+                        return Err(e.to_string());
+                    }
+                    last = Some(path.clone());
+                } else {
+                    let stem = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+                    let mut out = path.with_file_name(format!("{stem}_muted.mp4"));
+                    let mut n = 2;
+                    while out.exists() {
+                        out = path.with_file_name(format!("{stem}_muted{n}.mp4"));
+                        n += 1;
+                    }
+                    if let Err(e) = media::strip_audio(path, &out) {
+                        let _ = std::fs::remove_file(&out);
+                        return Err(e.message());
+                    }
+                    last = Some(out);
+                }
+            }
+            last.ok_or_else(|| "Nothing was selected.".to_string())
+        })();
+        Message::Exported(result)
+    });
 }
 
 /// Make a GIF of the kept part, with the width and speed picked from menus.
@@ -1597,6 +1676,8 @@ pub fn handle(message: Message) {
             match result {
                 Ok(_) => enforce_limit(),
                 Err(e) => {
+                    // A batch can fail halfway, after some files changed on disk.
+                    refresh();
                     crate::message(&format!("That did not work: {e}"), MB_ICONERROR);
                 }
             }

@@ -467,6 +467,36 @@ pub fn merge(inputs: &[PathBuf], out: &Path) -> std::result::Result<(), String> 
     Ok(())
 }
 
+/// Whether the file has a sound track.
+pub fn has_audio(path: &Path) -> bool {
+    reader(path, false).is_ok_and(|source| unsafe { source.GetNativeMediaType(AUDIO, 0).is_ok() })
+}
+
+/// Copy the picture into a new file with no sound, without re-encoding.
+pub fn strip_audio(input: &Path, out: &Path) -> Result<()> {
+    let source = reader(input, false)?;
+    let kind = unsafe { source.GetNativeMediaType(VIDEO, 0)? };
+    let at = video_stream(&source)?;
+    unsafe {
+        let sink = sink(out, false, false)?;
+        let v = sink.AddStream(&kind)?;
+        sink.SetInputMediaType(v, &kind, None)?;
+        sink.BeginWriting()?;
+        // Read the picture stream alone: reading every stream would stop at the first
+        // END, and a sound track that ends before the picture would cut the video short.
+        loop {
+            let r = read(&source, at)?;
+            if let Some(sample) = r.sample {
+                sink.WriteSample(v, &sample)?;
+            }
+            if r.flags & END != 0 {
+                break;
+            }
+        }
+        sink.Finalize()
+    }
+}
+
 /// Draw one caption line over a BGRA picture, with a dark band behind it.
 /// `place` is 0 at the top, 1 in the middle, 2 at the bottom.
 fn draw_caption(bgra: &mut [u8], width: u32, height: u32, text: &str, place: usize) {
@@ -509,7 +539,7 @@ fn draw_caption(bgra: &mut [u8], width: u32, height: u32, text: &str, place: usi
 /// Re-encode the `ranges` of `input` into `out`, drawing captions on the picture.
 /// A caption is (text, from, to, place), in input seconds, with place 0 top / 1 middle / 2 bottom.
 pub fn export_captions(
-    input: &Path, out: &Path, ranges: &[(f64, f64)], captions: &[(String, f64, f64, usize)],
+    input: &Path, out: &Path, ranges: &[(f64, f64)], captions: &[(String, f64, f64, usize)], sound: bool,
 ) -> Result<()> {
     let (width, height, fps) = unsafe {
         let source = reader(input, false)?;
@@ -520,7 +550,7 @@ pub fn export_captions(
     };
     let kept = |t: f64| ranges.iter().any(|(a, b)| t >= *a && t < *b);
     // Sound first: its length decides whether the file gets an audio stream at all.
-    let with_audio = unsafe {
+    let with_audio = sound && unsafe {
         match (reader(input, false), audio_type(&MFAudioFormat_PCM)) {
             (Ok(source), Ok(pcm)) => {
                 pcm.SetUINT32(&MF_MT_AUDIO_BLOCK_ALIGNMENT, 4).is_ok() && source.SetCurrentMediaType(AUDIO, None, &pcm).is_ok()
@@ -579,14 +609,14 @@ pub fn export_captions(
 }
 
 /// Re-encode `from..to` seconds of a clip.
-pub fn export(input: &Path, out: &Path, from: f64, to: f64, target: Target) -> Result<()> {
-    export_ranges(input, out, &[(from, to)], target)
+pub fn export(input: &Path, out: &Path, from: f64, to: f64, target: Target, sound: bool) -> Result<()> {
+    export_ranges(input, out, &[(from, to)], target, sound)
 }
 
-/// Re-encode several pieces of a clip, one after the other, into one file.
-pub fn export_ranges(input: &Path, out: &Path, ranges: &[(f64, f64)], target: Target) -> Result<()> {
+/// Re-encode several pieces of a clip, one after the other, into one file. `sound` false drops the sound.
+pub fn export_ranges(input: &Path, out: &Path, ranges: &[(f64, f64)], target: Target, sound: bool) -> Result<()> {
     // The graphics card does it with a tenth of the CPU time; if it refuses, the CPU will not.
-    transcode(input, out, ranges, target, true).or_else(|_| transcode(input, out, ranges, target, false))
+    transcode(input, out, ranges, target, true, sound).or_else(|_| transcode(input, out, ranges, target, false, sound))
 }
 
 /// Wait while the encoder is far behind, so decoded frames do not pile up in memory.
@@ -603,10 +633,10 @@ fn catch_up(writer: &Writer) {
     }
 }
 
-fn transcode(input: &Path, out: &Path, ranges: &[(f64, f64)], target: Target, hardware: bool) -> Result<()> {
+fn transcode(input: &Path, out: &Path, ranges: &[(f64, f64)], target: Target, hardware: bool, sound: bool) -> Result<()> {
     let source = reader(input, true)?;
     let (native, has_audio) = unsafe {
-        (source.GetNativeMediaType(VIDEO, 0)?, source.GetNativeMediaType(AUDIO, 0).is_ok())
+        (source.GetNativeMediaType(VIDEO, 0)?, sound && source.GetNativeMediaType(AUDIO, 0).is_ok())
     };
     let (size, rate) = unsafe { (native.GetUINT64(&MF_MT_FRAME_SIZE)?, native.GetUINT64(&MF_MT_FRAME_RATE)?) };
     let (mut width, mut height) = ((size >> 32) as u32, size as u32);
@@ -639,6 +669,9 @@ fn transcode(input: &Path, out: &Path, ranges: &[(f64, f64)], target: Target, ha
         source.SetCurrentMediaType(VIDEO, None, &video)?;
         if has_audio {
             source.SetCurrentMediaType(AUDIO, None, &audio_type(&MFAudioFormat_PCM)?)?;
+        } else if !sound && source.GetNativeMediaType(AUDIO, 0).is_ok() {
+            // Left selected, its samples would end the read loop before the picture does.
+            source.SetStreamSelection(AUDIO, false)?;
         }
     }
     let writer = match target {
@@ -795,7 +828,7 @@ mod decode_tests {
         }
         writer.finish().unwrap();
         // Keep 0-1 s and 3-4.5 s: 2.5 s in all.
-        export_ranges(&a, &b, &[(0.0, 1.0), (3.0, 4.5)], Target::Same).unwrap();
+        export_ranges(&a, &b, &[(0.0, 1.0), (3.0, 4.5)], Target::Same, true).unwrap();
         let length = duration(&b).unwrap();
         std::fs::remove_file(a).unwrap();
         std::fs::remove_file(b).unwrap();
@@ -830,6 +863,43 @@ mod decode_tests {
     }
 
     #[test]
+    fn muted_copy_keeps_the_picture_and_drops_the_sound() {
+        startup().unwrap();
+        let f = Format { width: 320, height: 192, fps: 30, bitrate: 1_000_000 };
+        let id = std::process::id();
+        let dir = std::env::temp_dir();
+        let (a, b) = (
+            dir.join(format!("screenrust-mute-in-{id}.mp4")),
+            dir.join(format!("screenrust-mute-out-{id}.mp4")),
+        );
+        let writer = Writer::create(&a, f, true, false).unwrap();
+        let grey = vec![150u8; 320 * 192 * 3 / 2];
+        let tone = [100i16; 3200];
+        for i in 0..30 {
+            writer.video(&grey, i).unwrap();
+            // Half a second of sound under a full second of picture.
+            if i < 15 {
+                writer.audio(&tone, i * 1600).unwrap();
+            }
+        }
+        writer.finish().unwrap();
+        assert!(has_audio(&a));
+        strip_audio(&a, &b).unwrap();
+        assert!(!has_audio(&b));
+        let length = duration(&b).unwrap();
+        // The re-encoding path drops the sound too, and keeps the whole picture.
+        let trimmed = dir.join(format!("screenrust-mute-export-{id}.mp4"));
+        export_ranges(&a, &trimmed, &[(0.0, 1.0)], Target::Same, false).unwrap();
+        assert!(!has_audio(&trimmed));
+        let trimmed_length = duration(&trimmed).unwrap();
+        for p in [a, b, trimmed] {
+            std::fs::remove_file(p).unwrap();
+        }
+        assert!((length - 1.0).abs() < 0.2, "muted clip is {length} s");
+        assert!((trimmed_length - 1.0).abs() < 0.2, "trimmed muted clip is {trimmed_length} s");
+    }
+
+    #[test]
     fn captioned_clips_keep_their_length() {
         startup().unwrap();
         let f = Format { width: 320, height: 192, fps: 30, bitrate: 1_000_000 };
@@ -846,7 +916,7 @@ mod decode_tests {
         }
         writer.finish().unwrap();
         let captions = [("Nice shot".to_string(), 0.2, 0.6, 2)];
-        export_captions(&a, &b, &[(0.0, 1.0)], &captions).unwrap();
+        export_captions(&a, &b, &[(0.0, 1.0)], &captions, true).unwrap();
         let length = duration(&b).unwrap();
         std::fs::remove_file(a).unwrap();
         std::fs::remove_file(b).unwrap();

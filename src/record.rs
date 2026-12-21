@@ -226,7 +226,7 @@ fn save(
     if let Some(keep) = exact {
         let length = (end - start) as f64 / SECOND as f64;
         if length > keep + 0.05 {
-            media::export(&joined, out, length - keep, length, media::Target::Same)?;
+            media::export(&joined, out, length - keep, length, media::Target::Same, true)?;
         } else {
             std::fs::copy(&joined, out).map_err(|_| windows::core::Error::empty())?;
         }
@@ -944,13 +944,13 @@ mod live {
         }
         assert!((5.5..9.0).contains(&media::duration(saved[1]).unwrap()));
         let trimmed = out.join("trim.mp4");
-        media::export(clip, &trimmed, 2.0, 6.0, media::Target::Same).unwrap();
+        media::export(clip, &trimmed, 2.0, 6.0, media::Target::Same, true).unwrap();
         let t = media::duration(&trimmed).unwrap();
         println!("trim 2..6: {t:.1} s");
         assert!((3.5..4.6).contains(&t));
         let small = out.join("small.mp4");
         let started = Instant::now();
-        media::export(clip, &small, 0.0, media::duration(clip).unwrap(), media::Target::Fit(1_000_000)).unwrap();
+        media::export(clip, &small, 0.0, media::duration(clip).unwrap(), media::Target::Fit(1_000_000), true).unwrap();
         let bytes = std::fs::metadata(&small).unwrap().len();
         println!("shrink to 1000 KB: {} KB in {:.1} s", bytes / 1024, started.elapsed().as_secs_f64());
         assert!(bytes < 1_100_000);
@@ -959,7 +959,7 @@ mod live {
             let file = out.join(format!("{name}.mp4"));
             let started = Instant::now();
             let tallest = if quality > 50 { 4320 } else { 720 };
-            media::export(clip, &file, 0.0, media::duration(clip).unwrap(), media::Target::Quality(quality, tallest)).unwrap();
+            media::export(clip, &file, 0.0, media::duration(clip).unwrap(), media::Target::Quality(quality, tallest), true).unwrap();
             let bytes = std::fs::metadata(&file).unwrap().len();
             println!("compress '{name}': {} -> {} KB in {:.1} s", original / 1024, bytes / 1024, started.elapsed().as_secs_f64());
         }
