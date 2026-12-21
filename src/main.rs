@@ -696,8 +696,8 @@ fn toggle_fullscreen() {
         } else {
             let (style, place) = app(|a| (a.saved_style, a.saved_place.take()));
             SetWindowLongW(main, GWL_STYLE, style as i32);
-            if let Some(mut place) = place {
-                SetWindowPlacement(main, &mut place);
+            if let Some(place) = place {
+                SetWindowPlacement(main, &place);
             }
             SetWindowPos(main, null_mut(), 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER);
         }

@@ -82,7 +82,7 @@ fn rgb(key: u32) -> [u8; 3] {
 /// Median-cut palette: split the widest box at its weighted median until `max` boxes exist.
 fn quantize(bgra: &[u8], max: usize) -> Vec<[u8; 3]> {
     let mut hist: HashMap<u32, u32> = HashMap::new();
-    for p in bgra.chunks_exact(4) {
+    for p in bgra.as_chunks::<4>().0 {
         *hist.entry(key(p)).or_insert(0) += 1;
     }
     // HashMap order is random; sort so equal inputs give equal output.
@@ -204,7 +204,7 @@ fn nearest(palette: &[[u8; 3]], color: [u8; 3]) -> u8 {
 /// Nearest palette index per pixel, memoized because frames repeat colors heavily.
 fn index_pixels(bgra: &[u8], palette: &[[u8; 3]]) -> Vec<u8> {
     let mut seen: HashMap<u32, u8> = HashMap::new();
-    bgra.chunks_exact(4)
+    bgra.as_chunks::<4>().0.iter()
         .map(|p| {
             let k = key(p);
             *seen.entry(k).or_insert_with(|| nearest(palette, rgb(k)))
