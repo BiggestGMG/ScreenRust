@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering::Relaxed;
 use std::{ptr::null, ptr::null_mut, time::Instant};
 use windows_sys::Win32::{
-    Foundation::*, Graphics::Gdi::*, System::DataExchange::*, System::Memory::*,
+    Foundation::*, Graphics::Gdi::*, System::DataExchange::*, System::Memory::*, System::Threading::*,
     UI::Controls::Dialogs::*, UI::Input::KeyboardAndMouse::*, UI::Shell::*, UI::WindowsAndMessaging::*,
 };
 
@@ -43,7 +43,7 @@ pub fn check_codec() {
 const DISCORD_BYTES: u64 = 19_500_000; // the free limit is 20 MB
 const CARD: (i32, i32) = (168, 140); // logical card size
 const THUMB: (i32, i32) = (160, 90);
-const MAX_GIF_FRAMES: usize = 600; // keeps a long range from filling memory
+const MAX_GIF_FRAMES: usize = 600; // keeps a long range from making a huge file
 const RECORD_TIMER: usize = 2;
 pub const PLAY_TIMER: usize = 4;
 
@@ -55,6 +55,7 @@ pub enum Message {
     Uploaded(usize, Vec<(PathBuf, Result<String, String>)>),
     BackedUp(Result<(), String>),
     TrimFrames(Vec<Bitmap>),
+    Opened,
 }
 
 pub struct Clip {
@@ -108,6 +109,7 @@ pub struct State {
     pub auto: bool,                 // replay switched on because a game is fullscreen
     pub countdown: Option<Instant>,  // counting down before a manual recording starts
     away: u32,                      // checks since the game was last seen
+    stale: bool,                    // thumbnails were put off while the window was hidden
     warned: bool,                   // the storage limit warning was shown
     pub window: isize,              // a window picked to record; 0 for none
     game: isize,                    // the game window last seen
@@ -125,6 +127,11 @@ fn window() -> HWND {
 fn background(work: impl FnOnce() -> Message + Send + 'static) {
     let target = window() as isize;
     std::thread::spawn(move || post(target, work()));
+}
+
+/// The window came to the front: fetch the thumbnails that were put off.
+pub fn opened(window: HWND) {
+    post(window as isize, Message::Opened);
 }
 
 fn post(window: isize, message: Message) {
@@ -472,8 +479,7 @@ pub fn apply() {
         drop(old); // waits for the thread, which saves anything unfinished
         let recorder = wanted.map(|config| {
             let target = main as isize;
-            let temp = std::env::temp_dir().join(format!("ScreenRust-replay-{}", std::process::id()));
-            Recorder::start(config, library::videos(), temp, move |e| post(target, Message::Recorder(e)))
+            Recorder::start(config, library::videos(), move |e| post(target, Message::Recorder(e)))
         });
         app(|a| {
             a.video.recorder = recorder;
@@ -587,13 +593,10 @@ pub fn shutdown() {
 
 // ---------------------------------------------------------------- library
 
-/// Re-read the folder, newest first, and fetch missing thumbnails.
-pub fn refresh() {
+/// The files in `folder` with one of these extensions, newest first.
+fn files(folder: &Path, wanted: &[&str]) -> Vec<(std::time::SystemTime, Clip)> {
     let stars = library::stars();
-    let (gallery, search, sort) = app(|a| (a.video.gallery, a.video.search.to_lowercase(), a.video.sort));
-    let folder = if gallery { library::screenshots() } else { library::videos() };
-    let wanted: &[&str] = if gallery { &["png", "jpg", "jpeg", "gif"] } else { &["mp4"] };
-    let mut clips: Vec<(std::time::SystemTime, Clip)> = std::fs::read_dir(folder)
+    let mut all: Vec<(std::time::SystemTime, Clip)> = std::fs::read_dir(folder)
         .into_iter()
         .flatten()
         .flatten()
@@ -601,21 +604,27 @@ pub fn refresh() {
             let path = e.path();
             let meta = e.metadata().ok()?;
             let extension = path.extension()?.to_ascii_lowercase();
-            wanted
-                .iter()
-                .any(|w| extension == *w)
-                .then(|| {
-                    let starred = path.file_name().is_some_and(|n| stars.contains(n.to_string_lossy().as_ref()));
-                    (meta.modified().unwrap_or(std::time::UNIX_EPOCH), Clip { path, bytes: meta.len(), starred })
-                })
+            wanted.iter().any(|w| extension == *w).then(|| {
+                let starred = path.file_name().is_some_and(|n| stars.contains(n.to_string_lossy().as_ref()));
+                (meta.modified().unwrap_or(std::time::UNIX_EPOCH), Clip { path, bytes: meta.len(), starred })
+            })
         })
         .collect();
+    all.sort_by_key(|c| std::cmp::Reverse(c.0));
+    all
+}
+
+/// Re-read the folder and fetch missing thumbnails.
+pub fn refresh() {
+    let (gallery, search, sort) = app(|a| (a.video.gallery, a.video.search.to_lowercase(), a.video.sort));
+    let folder = if gallery { library::screenshots() } else { library::videos() };
+    let mut clips = files(&folder, if gallery { &["png", "jpg", "jpeg", "gif"] } else { &["mp4"] });
     match sort {
-        1 => clips.sort_by_key(|c| c.0),
+        1 => clips.reverse(),
         2 => clips.sort_by_key(|c| std::cmp::Reverse(c.1.bytes)),
         3 => clips.sort_by_key(|c| c.1.bytes),
         4 => clips.sort_by_key(|c| c.1.path.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default()),
-        _ => clips.sort_by_key(|c| std::cmp::Reverse(c.0)),
+        _ => {}
     }
     let game_of = |p: &Path| {
         let stem = p.file_stem().unwrap_or_default().to_string_lossy().into_owned();
@@ -649,6 +658,13 @@ pub fn refresh() {
         // shortcut: thumbnails for the newest 60 clips only; page them if libraries get bigger.
         v.clips.iter().take(60).map(|c| c.path.clone()).filter(|p| !v.thumbs.contains_key(p)).collect()
     });
+    // Nobody sees them while the window is hidden, and a game may need the processor:
+    // the window asks again when it is opened.
+    let hidden = unsafe { IsWindowVisible(window()) == 0 || IsIconic(window()) != 0 };
+    app(|a| a.video.stale = hidden);
+    if hidden || missing.is_empty() {
+        return;
+    }
     let cache = thumb_cache();
     let missing: Vec<PathBuf> = app(|a| {
         missing
@@ -669,6 +685,7 @@ pub fn refresh() {
     if !missing.is_empty() {
         let target = window() as isize;
         std::thread::spawn(move || {
+            unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
             let _ = media::startup();
             for path in missing {
                 let video = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("mp4"));
@@ -961,20 +978,18 @@ pub fn star() {
 /// After a new video: warn about, or clean up past, the storage limit.
 fn enforce_limit() {
     refresh();
-    let (limit, autoclean, clips, warned) = app(|a| {
-        let clips: Vec<(bool, u64)> = a.video.clips.iter().map(|c| (c.starred, c.bytes)).collect();
-        (a.settings.limit_gb as u64 * 1_000_000_000, a.settings.autoclean, clips, a.video.warned)
-    });
+    let (limit, autoclean, warned) =
+        app(|a| (a.settings.limit_gb as u64 * 1_000_000_000, a.settings.autoclean, a.video.warned));
+    // The folder itself, not the page: that can show screenshots, one game, or another order.
+    let all = files(&library::videos(), &["mp4"]);
+    let clips: Vec<(bool, u64)> = all.iter().map(|(_, c)| (c.starred, c.bytes)).collect();
     if clips.iter().map(|c| c.1).sum::<u64>() <= limit {
         return;
     }
     if autoclean {
-        let old: Vec<PathBuf> = app(|a| {
-            library::over_limit(&clips, limit).into_iter().filter_map(|i| Some(a.video.clips.get(i)?.path.clone())).collect()
-        });
-        old.iter().for_each(|p| {
-            library::recycle(p);
-        });
+        for i in library::over_limit(&clips, limit) {
+            library::recycle(&all[i].1.path);
+        }
         refresh();
     } else if !warned {
         app(|a| a.video.warned = true);
@@ -1463,32 +1478,50 @@ fn make_gif(path: &Path, from: f64, to: f64, width: u32, fps: u32, out: &Path) -
     let size = media::size(path).map_err(fail)?;
     let w = (if width == 0 { size.0 } else { width.min(size.0) }).max(2) & !1;
     let h = ((size.1 as f64 * w as f64 / size.0 as f64) as u32).max(2) & !1;
-    let step = 1.0 / fps as f64;
-    let (mut next, mut picture) = (from, Vec::new());
-    let mut frames: Vec<Vec<u8>> = Vec::new();
-    media::decode_nv12(path, size.0, size.1, |time, nv12| {
-        let t = time as f64 / 10_000_000.0;
-        if t < from || t > to {
-            return Ok(());
+    let total = (((to - from) * fps as f64).ceil() as usize).clamp(1, MAX_GIF_FRAMES);
+    // Under another name until it is whole, so a failure leaves the old GIF alone.
+    let part = out.with_extension("gif.part");
+    let result = (|| {
+        let file = std::fs::File::create(&part).map_err(|e| e.to_string())?;
+        let mut gif = crate::gif::Gif::new(std::io::BufWriter::new(file), w, h).map_err(|e| e.to_string())?;
+        let (mut shown, mut bgra) = (Vec::new(), Vec::new()); // the picture on screen, and the same in BGRA
+        let (mut count, mut failed) = (0, None);
+        // Show the current picture until tick `until` of the GIF's clock, however long that is:
+        // recordings skip frames while the screen is still.
+        let mut show = |shown: &[u8], until: usize| {
+            if until > count && !shown.is_empty() {
+                record::nv12_to_bgra(shown, size, (w, h), &mut bgra);
+                failed = failed.take().or(gif.frame(&bgra, crate::gif::delay(count, until, fps)).err());
+                count = until;
+            }
+            count < total && failed.is_none()
+        };
+        let mut more = true;
+        let decoded = media::decode_nv12(path, size.0, size.1, |time, nv12| {
+            let ticks = (time as f64 / 10_000_000.0 - 0.001 - from) * fps as f64;
+            more = show(&shown, (ticks.ceil().max(0.0) as usize).min(total));
+            shown.clear();
+            shown.extend_from_slice(nv12);
+            // The error only ends the reading early.
+            if more { Ok(()) } else { Err(windows::core::Error::empty()) }
+        });
+        if more {
+            decoded.map_err(fail)?;
+            show(&shown, total);
         }
-        // One picture for each moment of the GIF's clock.
-        while t >= next && next <= to && frames.len() < MAX_GIF_FRAMES {
-            record::nv12_to_bgra(nv12, size, (w, h), &mut picture);
-            frames.push(picture.clone());
-            next += step;
+        if let Some(e) = failed {
+            return Err(e.to_string());
         }
-        Ok(())
-    })
-    .map_err(fail)?;
-    if frames.is_empty() {
-        return Err("No pictures in that part.".into());
+        if count == 0 {
+            return Err("No pictures in that part.".into());
+        }
+        gif.finish().map_err(|e| e.to_string())?;
+        std::fs::rename(&part, out).map_err(|e| e.to_string())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&part);
     }
-    let shown: Vec<&[u8]> = frames.iter().map(|f| f.as_slice()).collect();
-    let bytes = crate::gif::encode(&shown, w, h, (100 / fps).max(1) as u16);
-    if bytes.is_empty() {
-        return Err("The GIF came out empty.".into());
-    }
-    std::fs::write(out, bytes).map_err(|e| e.to_string())
+    result
 }
 
 /// Join the selected clips into one file, oldest first, without re-encoding.
@@ -1657,6 +1690,12 @@ pub fn handle(message: Message) {
                 crate::redraw_all();
             }
             crate::message(&text, MB_ICONWARNING);
+        }
+        Message::Opened => {
+            if app(|a| a.video.stale) {
+                refresh();
+                crate::redraw_all();
+            }
         }
         Message::Thumbnail(path, image, seconds) => {
             // Keep it, so the next run skips the decode.
@@ -2066,6 +2105,29 @@ pub fn upload_site(youtube: bool) {
 
 #[cfg(test)]
 mod tests {
+    /// A recording of a still screen has few pictures, but the GIF lasts as long as the clip.
+    #[test]
+    fn a_gif_keeps_the_time_of_skipped_frames() {
+        crate::media::startup().unwrap();
+        let clip = std::env::temp_dir().join(format!("screenrust-gif-{}.mp4", std::process::id()));
+        let format = crate::media::Format { width: 320, height: 192, fps: 30, bitrate: 1_000_000 };
+        let writer = crate::media::Writer::create(&clip, format, false, false).unwrap();
+        for i in 0..12 {
+            writer.video(&vec![100 + i as u8 * 10; 320 * 192 * 3 / 2], i * 10).unwrap(); // 3 a second for 4 s
+        }
+        writer.finish().unwrap();
+        let out = clip.with_extension("gif");
+        super::make_gif(&clip, 1.0, 3.0, 160, 15, &out).unwrap();
+        let gif = std::fs::read(&out).unwrap();
+        for p in [clip, out] {
+            std::fs::remove_file(p).unwrap();
+        }
+        let delays: Vec<u16> =
+            gif.windows(6).filter(|w| w[..4] == [0x21, 0xF9, 4, 4]).map(|w| u16::from_le_bytes([w[4], w[5]])).collect();
+        assert_eq!(delays.iter().sum::<u16>(), 200, "{delays:?}");
+        assert!((6..=8).contains(&delays.len()), "each picture is stored once: {delays:?}");
+    }
+
     #[test]
     fn cuts_leave_the_rest_in_order() {
         use super::keeps;
@@ -2099,6 +2161,21 @@ mod tests {
         assert!((w / h - 16.0 / 9.0).abs() < 0.03, "shape kept: {w}x{h}");
         assert_eq!((r.top + r.bottom) / 2, 280, "centered in the whole area");
         assert!(r.left >= 0 && r.right <= 1000 && r.top >= 0 && r.bottom <= 560);
+    }
+
+    /// Auto-clean removes from the end of this list, so its order decides which clips go.
+    #[test]
+    fn files_come_newest_first() {
+        let dir = std::env::temp_dir().join(format!("screenrust-order-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (name, age) in [("old.mp4", 300), ("new.mp4", 10), ("middle.MP4", 60), ("shot.png", 1)] {
+            let file = std::fs::File::create(dir.join(name)).unwrap();
+            file.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(age)).unwrap();
+        }
+        let names: Vec<_> =
+            super::files(&dir, &["mp4"]).iter().map(|c| c.1.path.file_name().unwrap().to_os_string()).collect();
+        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!(names, ["new.mp4", "middle.MP4", "old.mp4"]);
     }
 
     #[test]

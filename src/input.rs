@@ -21,7 +21,6 @@ const PROMPT: usize = 11;
 struct Ask {
     text: Vec<u16>,
     ok: bool,
-    font: HFONT,
     brush: HBRUSH, // the dark background, reused by every control
 }
 
@@ -43,8 +42,7 @@ unsafe extern "system" fn ask_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 let create = &*(lp as *const CREATESTRUCTW);
                 let ask = &mut *(create.lpCreateParams as *mut Ask);
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, ask as *mut Ask as isize);
-                let font = crate::ui::font(app(|a| a.scale), false);
-                ask.font = font;
+                let font = crate::ui::font(app(|a| a.scale), false); // shared: `ui` keeps and frees it
                 ask.brush = CreateSolidBrush(crate::ui::bgr(crate::ui::BAR));
                 let child = |class: &str, text: &str, id: usize, style: i32, r: RECT| {
                     let h = CreateWindowExW(
@@ -126,7 +124,7 @@ pub fn ask_text(title: &str, prompt: &str, current: &str) -> Option<String> {
         let mut at: RECT = zeroed();
         GetWindowRect(owner, &mut at);
         let r = centered(at, px(480), px(130));
-        let mut ask = Box::new(Ask { text: current.encode_utf16().collect(), ok: false, font: null_mut(), brush: null_mut() });
+        let mut ask = Box::new(Ask { text: current.encode_utf16().collect(), ok: false, brush: null_mut() });
         let hwnd = CreateWindowExW(
             WS_EX_DLGMODALFRAME, class.as_ptr(), wide(title).as_ptr(), WS_POPUP | WS_CAPTION | WS_SYSMENU,
             r.left, r.top, r.right - r.left, r.bottom - r.top, owner, null_mut(), instance,
@@ -156,9 +154,6 @@ pub fn ask_text(title: &str, prompt: &str, current: &str) -> Option<String> {
         EnableWindow(owner, 1);
         SetForegroundWindow(owner);
         SetFocus(owner); // back where it was opened from
-        if !ask.font.is_null() {
-            DeleteObject(ask.font as HGDIOBJ);
-        }
         if !ask.brush.is_null() {
             DeleteObject(ask.brush as HGDIOBJ);
         }

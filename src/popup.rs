@@ -18,10 +18,14 @@ thread_local! {
 /// The clip sound, decoded once from the MP3 kept in the exe.
 static CLIP_SOUND: std::sync::OnceLock<Option<Vec<u8>>> = std::sync::OnceLock::new();
 
+/// Decoding takes a moment, so it is done once, ahead of the first clip.
+pub fn load_sound() -> &'static Option<Vec<u8>> {
+    CLIP_SOUND.get_or_init(|| crate::media::wav_of(include_bytes!("../assets/clip.mp3")))
+}
+
 pub fn play_sound() {
-    let wav = CLIP_SOUND.get_or_init(|| crate::media::wav_of(include_bytes!("../assets/clip.mp3")));
     unsafe {
-        match wav {
+        match load_sound() {
             Some(wav) => {
                 PlaySoundW(wav.as_ptr().cast(), null_mut(), SND_MEMORY | SND_ASYNC | SND_NODEFAULT);
             }

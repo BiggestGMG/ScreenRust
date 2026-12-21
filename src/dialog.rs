@@ -25,8 +25,6 @@ struct Ask {
     body: Vec<u16>,
     yes_no: bool,
     answer: i32,
-    font: HFONT,
-    bold: HFONT,
     brush: HBRUSH,
 }
 
@@ -49,8 +47,8 @@ unsafe extern "system" fn ask_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 let create = &*(lp as *const CREATESTRUCTW);
                 let ask = &mut *(create.lpCreateParams as *mut Ask);
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, ask as *mut Ask as isize);
-                ask.font = ui::font(app(|a| a.scale), false);
-                ask.bold = ui::font(app(|a| a.scale), true);
+                // Shared fonts: `ui` keeps and frees them.
+                let (font, small) = (ui::font(app(|a| a.scale), false), ui::font(app(|a| a.scale), true));
                 ask.brush = CreateSolidBrush(ui::bgr(ui::BAR));
                 let mut client: RECT = zeroed();
                 GetClientRect(hwnd, &mut client);
@@ -60,13 +58,13 @@ unsafe extern "system" fn ask_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                         0, wide(class).as_ptr(), text.as_ptr(), WS_CHILD | WS_VISIBLE | WS_TABSTOP | style,
                         r.left, r.top, r.right - r.left, r.bottom - r.top, hwnd, id as HMENU, null_mut(), null(),
                     );
-                    SendMessageW(hwnd_child, WM_SETFONT, ask.font as usize, 0);
+                    SendMessageW(hwnd_child, WM_SETFONT, font as usize, 0);
                     hwnd_child
                 };
                 let mut heading: Vec<u16> = ask.heading.encode_utf16().collect();
                 heading.push(0);
                 let head = child("STATIC", &heading, HEADING, 0, RECT { left: px(18), top: px(16), right: w - px(18), bottom: px(40) });
-                SendMessageW(head, WM_SETFONT, ask.bold as usize, 0);
+                SendMessageW(head, WM_SETFONT, small as usize, 0);
                 child(
                     "EDIT", &ask.body, TEXT,
                     WS_BORDER | WS_VSCROLL | (ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL) as u32,
@@ -166,8 +164,6 @@ pub fn message(text: &str, flags: u32) -> i32 {
             body: body_text,
             yes_no: flags & 0xF == MB_YESNO,
             answer: 0,
-            font: null_mut(),
-            bold: null_mut(),
             brush: null_mut(),
         });
         let title = wide("ScreenRust");
@@ -201,12 +197,6 @@ pub fn message(text: &str, flags: u32) -> i32 {
         EnableWindow(owner, 1);
         SetForegroundWindow(owner);
         SetFocus(owner);
-        if !ask.font.is_null() {
-            DeleteObject(ask.font as HGDIOBJ);
-        }
-        if !ask.bold.is_null() {
-            DeleteObject(ask.bold as HGDIOBJ);
-        }
         if !ask.brush.is_null() {
             DeleteObject(ask.brush as HGDIOBJ);
         }

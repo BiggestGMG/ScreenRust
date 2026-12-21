@@ -54,11 +54,10 @@ struct Processor {
     video: ID3D11VideoContext,
     processor: ID3D11VideoProcessor,
     plain: ID3D11VideoProcessorInputView,  // the captured picture as it is
-    marked: ID3D11VideoProcessorInputView, // the copy with the pointer on it
-    brush: ID3D11RenderTargetView,
+    brush: ID3D11RenderTargetView, // paints on the captured picture
     pointer: Pointer,
     enumerator: ID3D11VideoProcessorEnumerator,
-    drawn: ID3D11Texture2D, // desktop copy the pointer is painted on
+    under: ID3D11Texture2D, // what the pointer covers, put back after each frame
     output: ID3D11Texture2D,
     staging: ID3D11Texture2D,
 }
@@ -203,9 +202,9 @@ impl Processor {
         fps: u32,
     ) -> Result<Processor> {
         let bind = D3D11_BIND_RENDER_TARGET.0 as u32;
-        let drawn = texture(device, from, DXGI_FORMAT_B8G8R8A8_UNORM, D3D11_USAGE_DEFAULT, bind, 0, 0)?;
+        let under = texture(device, (512, 512), DXGI_FORMAT_B8G8R8A8_UNORM, D3D11_USAGE_DEFAULT, bind, 0, 0)?;
         let mut brush = None;
-        unsafe { device.CreateRenderTargetView(&drawn, None, Some(&mut brush))? };
+        unsafe { device.CreateRenderTargetView(latest, None, Some(&mut brush))? };
         let output = texture(device, to, DXGI_FORMAT_NV12, D3D11_USAGE_DEFAULT, bind, 0, 0)?;
         let staging = texture(device, to, DXGI_FORMAT_NV12, D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ.0 as u32, 0)?;
         unsafe {
@@ -224,14 +223,13 @@ impl Processor {
             };
             let enumerator = video_device.CreateVideoProcessorEnumerator(&content)?;
             let processor = video_device.CreateVideoProcessor(&enumerator, 0)?;
-            let (mut plain, mut marked) = (None, None);
+            let mut plain = None;
             let input_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
                 FourCC: 0,
                 ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
                 Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 { Texture2D: D3D11_TEX2D_VPIV { MipSlice: 0, ArraySlice: 0 } },
             };
             video_device.CreateVideoProcessorInputView(latest, &enumerator, &input_desc, Some(&mut plain))?;
-            video_device.CreateVideoProcessorInputView(&drawn, &enumerator, &input_desc, Some(&mut marked))?;
             // RGB in at full range; BT.709 out at video range (matrix bit 2, range bits 4-5).
             video.VideoProcessorSetStreamColorSpace(&processor, 0, &D3D11_VIDEO_PROCESSOR_COLOR_SPACE { _bitfield: 0 });
             video.VideoProcessorSetOutputColorSpace(&processor, &D3D11_VIDEO_PROCESSOR_COLOR_SPACE { _bitfield: 4 | 1 << 4 });
@@ -240,11 +238,10 @@ impl Processor {
                 video,
                 processor,
                 plain: plain.ok_or_else(empty)?,
-                marked: marked.ok_or_else(empty)?,
                 brush: brush.ok_or_else(empty)?,
                 pointer: Pointer::new(device)?,
                 enumerator,
-                drawn,
+                under,
                 output,
                 staging,
             })
@@ -485,14 +482,17 @@ impl Screen {
         let p = self.processor.as_mut().ok_or_else(windows::core::Error::empty)?;
         unsafe {
             let view = output_view(&self.device, &p.enumerator, target)?;
-            let mut source = p.plain.clone();
+            let mut covered = None;
             if let Feed::Desktop(_) = self.feed {
                 // A game that hides the pointer costs no copy at all.
                 let origin = (self.monitor.left, self.monitor.top);
                 if let Some(at) = Pointer::find(origin, (self.monitor.width, self.monitor.height)) {
-                    self.context.CopyResource(&p.drawn, &self.latest);
-                    p.pointer.draw(&self.device, &self.context, &p.brush, at)?;
-                    source = p.marked.clone();
+                    // Only the patch under the pointer is copied, not the whole screen.
+                    if let Some(part) = p.pointer.area(&self.device, at, (self.monitor.width, self.monitor.height))? {
+                        self.context.CopySubresourceRegion(&p.under, 0, 0, 0, 0, &self.latest, 0, Some(&part));
+                        p.pointer.draw(&self.context, &p.brush, at);
+                        covered = Some(part);
+                    }
                 }
             } else {
                 // Window capture already includes the pointer.
@@ -512,11 +512,15 @@ impl Screen {
 
             let mut stream = D3D11_VIDEO_PROCESSOR_STREAM {
                 Enable: BOOL(1),
-                pInputSurface: ManuallyDrop::new(Some(source)),
+                pInputSurface: ManuallyDrop::new(Some(p.plain.clone())),
                 ..Default::default()
             };
             let done = p.video.VideoProcessorBlt(&p.processor, &view, 0, std::slice::from_ref(&stream));
             ManuallyDrop::drop(&mut stream.pInputSurface);
+            if let Some(part) = covered {
+                let back = D3D11_BOX { left: 0, top: 0, front: 0, right: part.right - part.left, bottom: part.bottom - part.top, back: 1 };
+                self.context.CopySubresourceRegion(&self.latest, 0, part.left, part.top, 0, &p.under, 0, Some(&back));
+            }
             done?;
         }
         Ok(())
@@ -585,6 +589,43 @@ pub fn covers_most(monitor: &Monitor, r: &RECT, percent: i64) -> bool {
 
 #[cfg(test)]
 mod tests {
+    /// Needs a desktop. The pointer is painted on the captured picture itself, so it must be
+    /// gone again after each frame, or it leaves trails.
+    #[test]
+    #[ignore]
+    fn the_pointer_leaves_no_trail() {
+        use super::*;
+        let mut screen = Screen::new(0, 0, (1280, 720), 60).unwrap();
+        while !screen.update() {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let size = (screen.monitor.width, screen.monitor.height);
+        let staging = texture(
+            &screen.device, size, DXGI_FORMAT_B8G8R8A8_UNORM, D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ.0 as u32, 0,
+        )
+        .unwrap();
+        let pixels = |s: &Screen| unsafe {
+            s.context.CopyResource(&staging, &s.latest);
+            let mut map = D3D11_MAPPED_SUBRESOURCE::default();
+            s.context.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut map)).unwrap();
+            let all = std::slice::from_raw_parts(map.pData as *const u8, (map.RowPitch * size.1) as usize).to_vec();
+            s.context.Unmap(&staging, 0);
+            all
+        };
+        let clean = pixels(&screen);
+        let mut out = Vec::new();
+        screen.nv12(&mut out).unwrap();
+        assert!(pixels(&screen) == clean, "the pointer stayed on the picture");
+        // At a corner, so the copied patch is cut by the edge of the screen.
+        let arrow = unsafe { LoadCursorW(std::ptr::null_mut(), IDC_ARROW) } as isize;
+        let p = screen.processor.as_mut().unwrap();
+        let at = (arrow, size.0 as i32 - 5, size.1 as i32 - 5);
+        let part = p.pointer.area(&screen.device, at, size).unwrap().unwrap();
+        assert_eq!((part.right, part.bottom), size);
+        p.pointer.draw(&screen.context, &p.brush, at);
+        assert!(pixels(&screen) != clean, "the pointer was not painted");
+    }
+
     #[test]
     fn a_maximized_window_counts_as_a_game_screen() {
         use super::Monitor;

@@ -1,69 +1,101 @@
 //! A dependency-free animated GIF89a encoder with median-cut color quantization.
 //!
 //! Limits: alpha is ignored (BGRA pixels are treated as opaque), there is no
-//! dithering, frames whose length is not `width * height * 4` are skipped, and an
-//! empty frame list gives an empty buffer.
+//! dithering, and frames whose length is not `width * height * 4` are skipped.
 use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
+use std::io::{Result, Write};
 
-/// Encode frames of packed BGRA (`width * height * 4` bytes each) into an animated GIF.
-/// `delay_cs` is hundredths of a second per frame.
-///
-/// Returns an empty buffer when there are no frames, no usable frames, or a zero
-/// width or height. Dimensions above 65535 are clamped to the GIF field limit.
-pub fn encode(frames: &[&[u8]], width: u32, height: u32, delay_cs: u16) -> Vec<u8> {
-    let (w, h) = (
-        width.min(u16::MAX as u32) as u16,
-        height.min(u16::MAX as u32) as u16,
-    );
-    let size = w as usize * h as usize * 4;
-    let frames: Vec<&[u8]> = frames.iter().copied().filter(|f| f.len() == size).collect();
-    if frames.is_empty() || size == 0 {
-        return Vec::new();
+/// A quick hash for the small whole numbers used here; the standard one is most of the work.
+#[derive(Default)]
+struct Quick(u64);
+
+impl Hasher for Quick {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        bytes.iter().for_each(|&b| self.write_u32(b as u32));
+    }
+    fn write_u32(&mut self, n: u32) {
+        let mixed = (self.0 ^ n as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        self.0 = mixed ^ mixed >> 32;
+    }
+}
+
+type Map<K, V> = HashMap<K, V, BuildHasherDefault<Quick>>;
+
+/// Writes frames as they come, so a long GIF never sits in memory. Call `finish` at the end.
+pub struct Gif<W: Write> {
+    out: W,
+    width: u16,
+    height: u16,
+}
+
+impl<W: Write> Gif<W> {
+    /// Dimensions above 65535 are clamped to the GIF field limit.
+    pub fn new(mut out: W, width: u32, height: u32) -> Result<Gif<W>> {
+        let (width, height) = (width.min(u16::MAX as u32) as u16, height.min(u16::MAX as u32) as u16);
+        let mut head = b"GIF89a".to_vec();
+        put16(&mut head, width);
+        put16(&mut head, height);
+        // No global color table: every frame carries its own local table.
+        head.extend_from_slice(&[0x00, 0x00, 0x00]);
+        // Netscape looping extension; a loop count of 0 means forever.
+        head.extend_from_slice(&[0x21, 0xFF, 0x0B]);
+        head.extend_from_slice(b"NETSCAPE2.0");
+        head.extend_from_slice(&[0x03, 0x01, 0x00, 0x00, 0x00]);
+        out.write_all(&head)?;
+        Ok(Gif { out, width, height })
     }
 
-    let mut out = Vec::new();
-    out.extend_from_slice(b"GIF89a");
-    put16(&mut out, w);
-    put16(&mut out, h);
-    // No global color table: every frame carries its own local table.
-    out.extend_from_slice(&[0x00, 0x00, 0x00]);
-    // Netscape looping extension; a loop count of 0 means forever.
-    out.extend_from_slice(&[0x21, 0xFF, 0x0B]);
-    out.extend_from_slice(b"NETSCAPE2.0");
-    out.extend_from_slice(&[0x03, 0x01, 0x00, 0x00, 0x00]);
-
-    for frame in &frames {
-        let colors = quantize(frame, 256);
+    /// Add a picture of packed BGRA (`width * height * 4` bytes), shown for `delay_cs`
+    /// hundredths of a second. A picture of another size is skipped.
+    pub fn frame(&mut self, bgra: &[u8], delay_cs: u16) -> Result<()> {
+        if bgra.is_empty() || bgra.len() != self.width as usize * self.height as usize * 4 {
+            return Ok(());
+        }
+        let colors = quantize(bgra, 256);
         let table = colors.len().max(2).next_power_of_two();
         let bits = table.trailing_zeros(); // 1..=8, the size field is bits - 1
         let min = bits.max(2) as u8; // GIF forbids a minimum LZW code size below 2
-        let pixels = index_pixels(frame, &colors);
-        let data = lzw(&pixels, min);
+        let data = lzw(&index_pixels(bgra, &colors), min);
 
         // Graphic control extension: no transparency, and full frames overwrite their
         // predecessor, so "do not dispose" keeps every frame visible on its own.
-        out.extend_from_slice(&[0x21, 0xF9, 0x04, 0x04]);
-        put16(&mut out, delay_cs);
-        out.extend_from_slice(&[0x00, 0x00]);
+        let mut head = vec![0x21, 0xF9, 0x04, 0x04];
+        put16(&mut head, delay_cs);
+        head.extend_from_slice(&[0x00, 0x00]);
         // Image descriptor covering the whole screen, with a local color table.
-        out.push(0x2C);
-        put16(&mut out, 0);
-        put16(&mut out, 0);
-        put16(&mut out, w);
-        put16(&mut out, h);
-        out.push(0x80 | (bits - 1) as u8);
+        head.push(0x2C);
+        put16(&mut head, 0);
+        put16(&mut head, 0);
+        put16(&mut head, self.width);
+        put16(&mut head, self.height);
+        head.push(0x80 | (bits - 1) as u8);
         for i in 0..table {
-            out.extend_from_slice(&colors.get(i).copied().unwrap_or([0, 0, 0]));
+            head.extend_from_slice(&colors.get(i).copied().unwrap_or([0, 0, 0]));
         }
-        out.push(min);
+        head.push(min);
+        self.out.write_all(&head)?;
         for chunk in data.chunks(255) {
-            out.push(chunk.len() as u8);
-            out.extend_from_slice(chunk);
+            self.out.write_all(&[chunk.len() as u8])?;
+            self.out.write_all(chunk)?;
         }
-        out.push(0x00);
+        self.out.write_all(&[0x00])
     }
-    out.push(0x3B);
-    out
+
+    pub fn finish(mut self) -> Result<()> {
+        self.out.write_all(&[0x3B])?;
+        self.out.flush()
+    }
+}
+
+/// How long to show a picture that is up from tick `from` to `to`, in hundredths of a second.
+/// The rounding is spread over the pictures, so 15 or 30 a second play at the right speed.
+pub fn delay(from: usize, to: usize, fps: u32) -> u16 {
+    let at = |n: usize| (n * 100 + fps as usize / 2) / fps as usize;
+    (at(to) - at(from)) as u16
 }
 
 fn put16(out: &mut Vec<u8>, v: u16) {
@@ -81,7 +113,7 @@ fn rgb(key: u32) -> [u8; 3] {
 
 /// Median-cut palette: split the widest box at its weighted median until `max` boxes exist.
 fn quantize(bgra: &[u8], max: usize) -> Vec<[u8; 3]> {
-    let mut hist: HashMap<u32, u32> = HashMap::new();
+    let mut hist: Map<u32, u32> = Map::default();
     for p in bgra.as_chunks::<4>().0 {
         *hist.entry(key(p)).or_insert(0) += 1;
     }
@@ -203,8 +235,10 @@ fn nearest(palette: &[[u8; 3]], color: [u8; 3]) -> u8 {
 
 /// Nearest palette index per pixel, memoized because frames repeat colors heavily.
 fn index_pixels(bgra: &[u8], palette: &[[u8; 3]]) -> Vec<u8> {
-    let mut seen: HashMap<u32, u8> = HashMap::new();
-    bgra.as_chunks::<4>().0.iter()
+    let mut seen: Map<u32, u8> = Map::default();
+    bgra.as_chunks::<4>()
+        .0
+        .iter()
         .map(|p| {
             let k = key(p);
             *seen.entry(k).or_insert_with(|| nearest(palette, rgb(k)))
@@ -219,7 +253,7 @@ fn lzw(indices: &[u8], min: u8) -> Vec<u8> {
     let end = clear + 1;
     let mut lzw = Lzw {
         bits: Bits::default(),
-        dict: HashMap::new(),
+        dict: Map::default(),
         width: min + 1,
         next: end + 1,
         clear,
@@ -233,7 +267,7 @@ fn lzw(indices: &[u8], min: u8) -> Vec<u8> {
     };
     let mut w = first as u16;
     for &k in rest {
-        if let Some(&code) = lzw.dict.get(&(w, k)) {
+        if let Some(&code) = lzw.dict.get(&pair(w, k)) {
             w = code;
             continue;
         }
@@ -246,9 +280,14 @@ fn lzw(indices: &[u8], min: u8) -> Vec<u8> {
     lzw.bits.finish()
 }
 
+/// The table's key: a known string and the pixel after it.
+fn pair(w: u16, k: u8) -> u32 {
+    (w as u32) << 8 | k as u32
+}
+
 struct Lzw {
     bits: Bits,
-    dict: HashMap<(u16, u8), u16>,
+    dict: Map<u32, u16>,
     width: u32,
     next: u16,
     clear: u16,
@@ -269,7 +308,7 @@ impl Lzw {
 
     fn add(&mut self, w: u16, k: u8) {
         if self.next < 4096 {
-            self.dict.insert((w, k), self.next);
+            self.dict.insert(pair(w, k), self.next);
             self.next += 1;
         } else {
             // Table full: both sides drop it and start over.
@@ -322,20 +361,35 @@ mod tests {
         delay: u16,
     }
 
-    struct Gif {
+    struct Parsed {
         width: u16,
         height: u16,
         frames: Vec<Frame>,
         loops: usize,
     }
 
+    fn encode(frames: &[&[u8]], width: u32, height: u32, delay_cs: u16) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut gif = Gif::new(&mut out, width, height).unwrap();
+        frames.iter().for_each(|f| gif.frame(f, delay_cs).unwrap());
+        gif.finish().unwrap();
+        out
+    }
+
+    #[test]
+    fn delays_add_up_to_real_time() {
+        for fps in [10, 15, 20, 30] {
+            assert_eq!((0..fps as usize * 4).map(|n| delay(n, n + 1, fps) as u32).sum::<u32>(), 400, "{fps}");
+        }
+    }
+
     /// Walk the GIF block structure, so compressed bytes are never mistaken for markers.
-    fn parse(gif: &[u8]) -> Gif {
+    fn parse(gif: &[u8]) -> Parsed {
         assert_eq!(&gif[..6], b"GIF89a");
         let width = u16::from_le_bytes([gif[6], gif[7]]);
         let height = u16::from_le_bytes([gif[8], gif[9]]);
         assert_eq!(gif[10] & 0x80, 0, "no global color table expected");
-        let mut out = Gif {
+        let mut out = Parsed {
             width,
             height,
             frames: Vec::new(),
@@ -569,9 +623,7 @@ mod tests {
         let good = solid(2, 2, [1, 2, 3]);
         let short = vec![0u8; 7];
         assert_eq!(parse(&encode(&[&short, &good], 2, 2, 1)).frames.len(), 1);
-        assert!(encode(&[&short], 2, 2, 1).is_empty());
-        assert!(encode(&[], 2, 2, 1).is_empty());
-        assert!(encode(&[&good], 0, 2, 1).is_empty());
+        assert!(parse(&encode(&[&good], 0, 2, 1)).frames.is_empty());
     }
 
     #[test]
