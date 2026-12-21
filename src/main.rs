@@ -696,8 +696,8 @@ fn toggle_fullscreen() {
         } else {
             let (style, place) = app(|a| (a.saved_style, a.saved_place.take()));
             SetWindowLongW(main, GWL_STYLE, style as i32);
-            if let Some(mut place) = place {
-                SetWindowPlacement(main, &mut place);
+            if let Some(place) = place {
+                SetWindowPlacement(main, &place);
             }
             SetWindowPos(main, null_mut(), 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER);
         }
@@ -1096,7 +1096,7 @@ fn more_menu() {
         sub("Clip quality", choices(video::QUALITY_NAMES.iter().enumerate().map(|(i, q)| (QUALITY + i as i32, q.to_string(), i == s.quality)).collect())),
         item(COUNTDOWN, "Count down before recording", s.countdown),
         item(SEPARATE_MIC, "Keep the microphone as a separate track", s.separate_mic),
-        item(EXACT, "Exact clip length (off saves instantly)", s.exact),
+        item(EXACT, "Exact clip length (off keeps up to a second more)", s.exact),
         item(FAVOR, "Prioritize recording over the game", s.favor_recording),
         item(AUTOSTART, "Turn Replay on when a game is fullscreen", s.autostart),
         item(APP_SOUND, "Only the recorded window's sound", s.app_sound),
@@ -1802,6 +1802,10 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             }
             // Never keep swallowing keys once the user has switched away.
             WM_ACTIVATE if wp & 0xFFFF == 0 => cancel_recording(),
+            WM_ACTIVATE => {
+                video::opened(hwnd);
+                return DefWindowProcW(hwnd, msg, wp, lp); // it gives the window the keyboard
+            }
             WM_TIMER if wp == 1 => {
                 KillTimer(hwnd, wp);
                 overlay::start_capture();
@@ -2067,6 +2071,7 @@ fn main() {
             update::check(main, false);
         }
         video::apply();
+        std::thread::spawn(popup::load_sound); // so the first clip does not wait for it
         SetTimer(main, 7, 1000, None); // the clip timer over the game
         SetTimer(main, 3, 3000, None); // watches for a fullscreen game when asked to
         if app(|a| a.settings.video) {

@@ -33,16 +33,6 @@ impl Codec {
     }
 }
 
-/// The codec of an already-encoded stream, read from its media type.
-pub fn codec_of(kind: &IMFMediaType) -> Codec {
-    let subtype = unsafe { kind.GetGUID(&MF_MT_SUBTYPE) }.unwrap_or(MFVideoFormat_H264);
-    match subtype {
-        s if s == MFVideoFormat_HEVC => Codec::Hevc,
-        s if s == MFVideoFormat_AV1 => Codec::Av1,
-        _ => Codec::H264,
-    }
-}
-
 /// Whether this PC can encode `codec` at all.
 pub fn available(codec: Codec) -> bool {
     if media::startup().is_err() {
@@ -144,7 +134,28 @@ pub struct Video {
     events: Option<IMFMediaEventGenerator>,
     wanted: u32, // inputs the encoder has asked for
     waiting: VecDeque<IMFSample>,
+    empty: bool, // no pictures inside
     codec: Option<ICodecAPI>,
+}
+
+impl Drop for Video {
+    /// A hardware encoder works on threads of its own. Released with pictures still inside, it can
+    /// be busy on one when its memory goes, and that takes the whole program down.
+    fn drop(&mut self) {
+        if self.hardware() {
+            self.waiting.clear();
+            if !self.empty {
+                // Shorter than usual: a card that stopped answering must not hold up the rest.
+                let _ = self.drain_within(1, &mut Vec::new());
+            }
+            unsafe {
+                let _ = self.transform.ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
+                if let Ok(encoder) = self.transform.cast::<IMFShutdown>() {
+                    let _ = encoder.Shutdown();
+                }
+            }
+        }
+    }
 }
 
 impl Video {
@@ -168,17 +179,6 @@ impl Video {
         );
         let activate = found.first().ok_or_else(windows::core::Error::empty)?;
         Self::configure(unsafe { activate.ActivateObject()? }, None, false, f, codec)
-    }
-
-    /// The hardware encoder fed from system memory, for re-encoding a second or so.
-    /// Configured like the recording one, so the two streams can be joined.
-    pub fn standalone(f: Format, codec: Codec) -> Result<Video> {
-        let found = transforms(
-            MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_HARDWARE, MFMediaType_Video, Some(MFVideoFormat_NV12),
-            codec.subtype(),
-        );
-        let activate = found.first().ok_or_else(windows::core::Error::empty)?;
-        Self::configure(unsafe { activate.ActivateObject()? }, None, true, f, codec)
     }
 
     fn configure(transform: IMFTransform, manager: Option<&IMFDXGIDeviceManager>, hardware: bool, f: Format, codec: Codec) -> Result<Video> {
@@ -213,7 +213,7 @@ impl Video {
             transform.SetInputType(0, &media::video_type(&MFVideoFormat_NV12, f)?, 0)?;
             transform.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)?;
             transform.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)?;
-            Ok(Video { transform, events, wanted: 0, waiting: VecDeque::new(), codec: codec_api })
+            Ok(Video { transform, events, wanted: 0, waiting: VecDeque::new(), empty: true, codec: codec_api })
         }
     }
 
@@ -241,11 +241,16 @@ impl Video {
 
     /// Finish every frame still inside the encoder. Nothing may be encoded afterwards.
     pub fn drain(&mut self, out: &mut Vec<Packet>) -> Result<()> {
+        self.drain_within(10, out)
+    }
+
+    fn drain_within(&mut self, seconds: u64, out: &mut Vec<Packet>) -> Result<()> {
         let started = std::time::Instant::now();
         while !self.waiting.is_empty() && started.elapsed().as_secs() < 5 {
             self.poll(out)?;
             unsafe { windows_sys::Win32::System::Threading::Sleep(1) };
         }
+        self.empty = true;
         unsafe { self.transform.ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0)? };
         let Some(events) = &self.events else {
             while let Some(done) = pull(&self.transform)? {
@@ -253,7 +258,7 @@ impl Video {
             }
             return Ok(());
         };
-        while started.elapsed().as_secs() < 10 {
+        while started.elapsed().as_secs() < seconds {
             match unsafe { events.GetEvent(MF_EVENT_FLAG_NO_WAIT) } {
                 Ok(event) => {
                     let kind = unsafe { event.GetType()? };
@@ -277,6 +282,7 @@ impl Video {
     pub fn poll(&mut self, out: &mut Vec<Packet>) -> Result<()> {
         let Some(events) = &self.events else {
             while let Some(sample) = self.waiting.pop_front() {
+                self.empty = false;
                 unsafe { self.transform.ProcessInput(0, &sample, 0)? };
                 while let Some(done) = pull(&self.transform)? {
                     out.push(packet(&done)?);
@@ -302,6 +308,7 @@ impl Video {
             if self.wanted > 0
                 && let Some(sample) = self.waiting.pop_front()
             {
+                self.empty = false;
                 unsafe { self.transform.ProcessInput(0, &sample, 0)? };
                 self.wanted -= 1;
                 continue;
@@ -367,18 +374,6 @@ impl Audio {
             out.push(packet(&done)?);
         }
         Ok(())
-    }
-}
-
-/// The stream header a player needs; two streams can be joined only if it matches.
-pub fn header(kind: &IMFMediaType) -> Vec<u8> {
-    unsafe {
-        let size = kind.GetBlobSize(&MF_MT_MPEG_SEQUENCE_HEADER).unwrap_or(0);
-        let mut bytes = vec![0; size as usize];
-        match kind.GetBlob(&MF_MT_MPEG_SEQUENCE_HEADER, &mut bytes, None) {
-            Ok(()) => bytes,
-            Err(_) => Vec::new(),
-        }
     }
 }
 

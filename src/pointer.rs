@@ -132,12 +132,12 @@ impl Pointer {
         near.then_some((cursor.hCursor as isize, x, y))
     }
 
-    pub fn draw(
-        &mut self, device: &ID3D11Device, context: &ID3D11DeviceContext, target: &ID3D11RenderTargetView,
-        (cursor, x, y): (isize, i32, i32),
-    ) -> Result<()> {
+    /// The part of a `size` screen the pointer covers, if any. Loads its picture when it changed.
+    pub fn area(
+        &mut self, device: &ID3D11Device, (cursor, x, y): (isize, i32, i32), size: (u32, u32),
+    ) -> Result<Option<D3D11_BOX>> {
         if self.shape.as_ref().is_none_or(|s| s.0 != cursor) {
-            let Some((pixels, width, height, hx, hy)) = picture(cursor as HCURSOR) else { return Ok(()) };
+            let Some((pixels, width, height, hx, hy)) = picture(cursor as HCURSOR) else { return Ok(None) };
             let desc = D3D11_TEXTURE2D_DESC {
                 Width: width, Height: height, MipLevels: 1, ArraySize: 1, Format: DXGI_FORMAT_B8G8R8A8_UNORM,
                 SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Usage: D3D11_USAGE_IMMUTABLE,
@@ -152,7 +152,19 @@ impl Pointer {
             }
             self.shape = view.map(|v| (cursor, v, width, height, hx, hy));
         }
-        let Some((_, image, width, height, hx, hy)) = &self.shape else { return Ok(()) };
+        let Some((_, _, width, height, hx, hy)) = &self.shape else { return Ok(None) };
+        let within = |v: i32, most: u32| v.clamp(0, most as i32) as u32;
+        let (left, top) = (x - hx, y - hy);
+        let part = D3D11_BOX {
+            left: within(left, size.0), top: within(top, size.1), front: 0,
+            right: within(left + *width as i32, size.0), bottom: within(top + *height as i32, size.1), back: 1,
+        };
+        Ok((part.left < part.right && part.top < part.bottom).then_some(part))
+    }
+
+    /// Paint the pointer whose picture `area` loaded.
+    pub fn draw(&self, context: &ID3D11DeviceContext, target: &ID3D11RenderTargetView, (_, x, y): (isize, i32, i32)) {
+        let Some((_, image, width, height, hx, hy)) = &self.shape else { return };
         let corner = [(x - hx) as f32, (y - hy) as f32, *width as f32, *height as f32];
         let area = D3D11_VIEWPORT {
             TopLeftX: corner[0], TopLeftY: corner[1], Width: corner[2], Height: corner[3], MinDepth: 0.0, MaxDepth: 1.0,
@@ -171,7 +183,6 @@ impl Pointer {
             // The video processor cannot read a texture that is still bound for drawing.
             context.OMSetRenderTargets(None, None);
         }
-        Ok(())
     }
 }
 

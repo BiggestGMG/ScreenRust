@@ -159,7 +159,6 @@ pub struct Writer {
     sink: IMFSinkWriter,
     audio: Option<u32>,
     video: u32,
-    #[cfg_attr(not(test), allow(dead_code))] // used when tests write frames
     fps: u32,
 }
 
@@ -213,9 +212,13 @@ impl Writer {
         }
     }
 
+    #[cfg(test)]
     pub fn video(&self, nv12: &[u8], frame: u64) -> Result<()> {
-        let length = SECOND / self.fps as i64;
-        unsafe { self.sink.WriteSample(self.video, &sample(nv12, frame as i64 * length, length)?) }
+        self.video_at(nv12, frame as i64 * SECOND / self.fps as i64)
+    }
+
+    fn video_at(&self, nv12: &[u8], time: i64) -> Result<()> {
+        unsafe { self.sink.WriteSample(self.video, &sample(nv12, time, SECOND / self.fps as i64)?) }
     }
 
     /// `first` is the index of the first stereo sample.
@@ -264,6 +267,9 @@ fn video_stream(reader: &IMFSourceReader) -> Result<u32> {
 }
 
 /// Call `frame` with every decoded picture (NV12, tightly packed) and its time.
+///
+/// Exact clips begin with up to a second of pictures that pass in a moment (see `record::hurry`).
+/// Only the last of such a run is given, at the time the run began.
 pub fn decode_nv12(path: &Path, width: u32, height: u32, mut frame: impl FnMut(i64, &[u8]) -> Result<()>) -> Result<()> {
     let source = reader(path, false)?;
     unsafe {
@@ -272,9 +278,19 @@ pub fn decode_nv12(path: &Path, width: u32, height: u32, mut frame: impl FnMut(i
     }
     let (w, h) = (width as usize, height as usize);
     let mut packed = vec![0u8; w * h * 3 / 2];
+    let mut held: Option<(i64, i64)> = None; // when the picture in `packed` was shown: its run, itself
     loop {
         let r = read(&source, VIDEO)?;
         if let Some(sample) = r.sample {
+            let run = match held {
+                Some((run, last)) if r.time - last < PASSING => run,
+                Some((run, _)) => {
+                    frame(run, &packed)?;
+                    r.time
+                }
+                None => r.time,
+            };
+            held = Some((run, r.time));
             unsafe {
                 // Decoders pad every row (and the rows of the picture) to a multiple of 16 or
                 // more, and the media type does not say so. The buffer itself knows its pitch.
@@ -301,10 +317,9 @@ pub fn decode_nv12(path: &Path, width: u32, height: u32, mut frame: impl FnMut(i
                     return Err(windows::core::Error::empty());
                 }
             }
-            frame(r.time, &packed)?;
         }
         if r.flags & END != 0 {
-            return Ok(());
+            return held.map_or(Ok(()), |(run, _)| frame(run, &packed));
         }
     }
 }
@@ -391,6 +406,10 @@ pub fn bitrate_for(bytes: u64, seconds: f64) -> u32 {
     (total - AUDIO_BYTES as f64 * 8.0).clamp(150_000.0, 8_000_000.0) as u32
 }
 
+/// Pictures closer together than this are not meant to be seen: 240 a second are 4 ms apart.
+const PASSING: i64 = SECOND / 333;
+const ANY_STREAM: u32 = MF_SOURCE_READER_ALL_STREAMS.0 as u32;
+
 /// Which reader stream carries `major`, if the file has one.
 fn first_stream(source: &IMFSourceReader, major: &GUID) -> Option<u32> {
     for i in 0.. {
@@ -424,7 +443,8 @@ pub fn merge(inputs: &[PathBuf], out: &Path) -> std::result::Result<(), String> 
         }
     }
     unsafe {
-        let sink = sink(out, false, false).map_err(fail)?;
+        // Not throttled: that waits, for seconds, on a sound track that ended before the picture.
+        let sink = sink(out, false, true).map_err(fail)?;
         let v = sink.AddStream(&video_type).map_err(fail)?;
         sink.SetInputMediaType(v, &video_type, None).map_err(fail)?;
         let a = match &audio_type {
@@ -444,11 +464,32 @@ pub fn merge(inputs: &[PathBuf], out: &Path) -> std::result::Result<(), String> 
                 .ok()
                 .and_then(|value| i64::try_from(&value).ok())
                 .unwrap_or(0);
-            loop {
+            // The sound can end before the picture: read on until every stream has ended.
+            // One left out, such as a separate microphone track, would never say so.
+            source.SetStreamSelection(ANY_STREAM, false).map_err(fail)?;
+            let kept: Vec<u32> = [Some(video_at), audio_at].into_iter().flatten().collect();
+            for &i in &kept {
+                source.SetStreamSelection(i, true).map_err(fail)?;
+            }
+            let streams = kept.len();
+            let mut ended = std::collections::BTreeSet::new();
+            while ended.len() < streams {
                 let r = read(&source, ANY).map_err(fail)?;
                 if let Some(sample) = r.sample {
                     sample.SetSampleTime(r.time + offset).map_err(fail)?;
+                    // Reordered pictures carry a second time; left behind, the file loses them.
+                    if let Ok(decode) = sample.GetUINT64(&MFSampleExtension_DecodeTimestamp) {
+                        sample.SetUINT64(&MFSampleExtension_DecodeTimestamp, (decode as i64 + offset) as u64).map_err(fail)?;
+                    }
                     if r.stream == video_at {
+                        // The disk may write slower than it reads.
+                        for _ in 0..500 {
+                            let mut stats = MF_SINK_WRITER_STATISTICS { cb: size_of::<MF_SINK_WRITER_STATISTICS>() as u32, ..Default::default() };
+                            if sink.GetStatistics(v, &mut stats).is_err() || stats.dwByteCountQueued < 64_000_000 {
+                                break;
+                            }
+                            windows_sys::Win32::System::Threading::Sleep(1);
+                        }
                         sink.WriteSample(v, &sample).map_err(fail)?;
                     } else if Some(r.stream) == audio_at
                         && let Some(index) = a
@@ -457,7 +498,7 @@ pub fn merge(inputs: &[PathBuf], out: &Path) -> std::result::Result<(), String> 
                     }
                 }
                 if r.flags & END != 0 {
-                    break;
+                    ended.insert(r.stream);
                 }
             }
             offset += length;
@@ -541,14 +582,25 @@ fn draw_caption(bgra: &mut [u8], width: u32, height: u32, text: &str, place: usi
 pub fn export_captions(
     input: &Path, out: &Path, ranges: &[(f64, f64)], captions: &[(String, f64, f64, usize)], sound: bool,
 ) -> Result<()> {
-    let (width, height, fps) = unsafe {
+    let (width, height, fps, bitrate) = unsafe {
         let source = reader(input, false)?;
         let native = source.GetNativeMediaType(VIDEO, 0)?;
         let size = native.GetUINT64(&MF_MT_FRAME_SIZE)?;
         let rate = native.GetUINT64(&MF_MT_FRAME_RATE)?;
-        ((size >> 32) as u32, size as u32, (((rate >> 32) as f64 / (rate as u32).max(1) as f64).round() as u32).clamp(1, 60))
+        ((size >> 32) as u32, size as u32, (((rate >> 32) as f64 / (rate as u32).max(1) as f64).round() as u32).clamp(1, 240),
+            native.GetUINT32(&MF_MT_AVG_BITRATE).unwrap_or(4_000_000))
     };
-    let kept = |t: f64| ranges.iter().any(|(a, b)| t >= *a && t < *b);
+    // Where a moment of the input lands in the new file, if it is kept.
+    let placed = |t: f64| {
+        let mut before = 0.0;
+        for (a, b) in ranges {
+            if t >= *a && t < *b {
+                return Some(before + t - a);
+            }
+            before += b - a;
+        }
+        None
+    };
     // Sound first: its length decides whether the file gets an audio stream at all.
     let with_audio = sound && unsafe {
         match (reader(input, false), audio_type(&MFAudioFormat_PCM)) {
@@ -558,15 +610,11 @@ pub fn export_captions(
             _ => false,
         }
     };
-    let format = Format { width, height, fps, bitrate: 4_000_000 };
+    let format = Format { width, height, fps, bitrate };
     let writer = Writer::open(out, format, with_audio, true, true, &MFVideoFormat_H264, None)?;
     let (mut bgra, mut nv12) = (Vec::new(), Vec::new());
-    let mut frame = 0u64;
-    decode_nv12(input, width, height, |time, picture| {
-        let t = time as f64 / SECOND as f64;
-        if !kept(t) {
-            return Ok(());
-        }
+    let mut write = |t: f64, picture: &[u8]| {
+        let Some(at) = placed(t) else { return Ok(()) };
         nv12_to_bgra(picture, (width, height), (width, height), &mut bgra);
         for (text, from, to, place) in captions {
             if *from <= t && t < *to {
@@ -574,10 +622,30 @@ pub fn export_captions(
             }
         }
         to_nv12(&bgra, (width, height), (width, height), &mut nv12);
-        writer.video(&nv12, frame)?;
-        frame += 1;
+        // Recordings skip frames while the screen is still, so counting frames would lose time.
+        writer.video_at(&nv12, (at * SECOND as f64) as i64)
+    };
+    let mut shown: Option<(f64, Vec<u8>)> = None; // the last picture, and since when
+    decode_nv12(input, width, height, |time, picture| {
+        let t = time as f64 / SECOND as f64;
+        if let Some((since, before)) = &shown {
+            // A range that starts while a picture is up starts with that picture.
+            for (from, _) in ranges.iter().filter(|(from, _)| since < from && *from < t - 0.001) {
+                write(*from, before)?;
+            }
+        }
+        write(t, picture)?;
+        let (since, before) = shown.get_or_insert_default();
+        *since = t;
+        before.clear();
+        before.extend_from_slice(picture);
         Ok(())
     })?;
+    if let Some((since, before)) = &shown {
+        for (from, _) in ranges.iter().filter(|(from, _)| since < from) {
+            write(*from, before)?;
+        }
+    }
     if with_audio {
         let source = reader(input, false)?;
         let pcm = audio_type(&MFAudioFormat_PCM)?;
@@ -590,7 +658,7 @@ pub fn export_captions(
             let r = read(&source, AUDIO)?;
             if let Some(sample) = r.sample {
                 let t = r.time as f64 / SECOND as f64;
-                if kept(t) {
+                if placed(t).is_some() {
                     let buffer = unsafe { sample.ConvertToContiguousBuffer()? };
                     let (mut data, mut len) = (std::ptr::null_mut(), 0);
                     unsafe { buffer.Lock(&mut data, None, Some(&mut len))? };
@@ -609,6 +677,7 @@ pub fn export_captions(
 }
 
 /// Re-encode `from..to` seconds of a clip.
+#[cfg(test)]
 pub fn export(input: &Path, out: &Path, from: f64, to: f64, target: Target, sound: bool) -> Result<()> {
     export_ranges(input, out, &[(from, to)], target, sound)
 }
@@ -640,7 +709,7 @@ fn transcode(input: &Path, out: &Path, ranges: &[(f64, f64)], target: Target, ha
     };
     let (size, rate) = unsafe { (native.GetUINT64(&MF_MT_FRAME_SIZE)?, native.GetUINT64(&MF_MT_FRAME_RATE)?) };
     let (mut width, mut height) = ((size >> 32) as u32, size as u32);
-    let mut fps = (((rate >> 32) as f64 / (rate as u32).max(1) as f64).round() as u32).clamp(1, 60);
+    let mut fps = (((rate >> 32) as f64 / (rate as u32).max(1) as f64).round() as u32).clamp(1, 240);
     let original = unsafe { native.GetUINT32(&MF_MT_AVG_BITRATE).unwrap_or(4_000_000) };
     let bitrate = match target {
         Target::Fit(bytes) => bitrate_for(bytes, ranges.iter().map(|r| r.1 - r.0).sum()),
@@ -697,13 +766,56 @@ fn transcode(input: &Path, out: &Path, ranges: &[(f64, f64)], target: Target, ha
         let end = (to * SECOND as f64) as i64;
         let mut open = 1 + has_audio as usize;
         let mut finished = [false; 2];
+        // The picture that is up: since when, when it last changed, and itself.
+        let mut shown: Option<(i64, i64, IMFSample)> = None;
+        let put = |stream: u32, decoded: &IMFSample, time: i64, length: i64| -> Result<()> {
+            unsafe {
+                // A copy in a fresh sample: decoded ones carry their old timestamps along in
+                // attributes, and their buffers go back to the decoder.
+                let buffer = decoded.ConvertToContiguousBuffer()?;
+                let (mut data, mut len) = (std::ptr::null_mut(), 0);
+                buffer.Lock(&mut data, None, Some(&mut len))?;
+                let fresh = sample(std::slice::from_raw_parts(data, len as usize), offset + time - start, length);
+                buffer.Unlock()?;
+                let fresh = fresh?;
+                if stream == picture {
+                    catch_up(&writer);
+                }
+                let target = if stream == picture { Some(writer.video) } else { writer.audio };
+                if let Some(target) = target {
+                    writer.sink.WriteSample(target, &fresh)?;
+                }
+            }
+            Ok(())
+        };
         while open > 0 {
             let r = read(&source, ANY)?;
             let index = r.stream as usize;
             if index >= 2 || finished[index] {
                 continue;
             }
-            if r.flags & END != 0 || r.time >= end {
+            let over = r.flags & END != 0 || r.time >= end;
+            if r.stream == picture && (over || r.sample.is_some()) {
+                // A picture is written once the next one is known. Recordings skip frames while the
+                // screen is still, so the first may be from before the piece; and of the run that
+                // opens an exact clip, only the last counts.
+                let until = if over { end } else { r.time };
+                let passing = !over && shown.as_ref().is_some_and(|s| r.time - s.1 < PASSING);
+                if !passing
+                    && until > start
+                    && let Some((since, _, before)) = &shown
+                {
+                    let since = (*since).max(start);
+                    put(picture, before, since, until - since)?;
+                }
+                if let Some(decoded) = &r.sample
+                    && !over
+                {
+                    let since = shown.as_ref().filter(|_| passing).map_or(r.time, |s| s.0);
+                    shown = Some((since, r.time, decoded.clone()));
+                }
+            }
+            if over {
                 finished[index] = true;
                 open -= 1;
                 unsafe {
@@ -712,25 +824,8 @@ fn transcode(input: &Path, out: &Path, ranges: &[(f64, f64)], target: Target, ha
                 continue;
             }
             let Some(decoded) = r.sample else { continue };
-            if r.time < start {
-                continue;
-            }
-            unsafe {
-                // A copy in a fresh sample: decoded ones carry their old timestamps along in
-                // attributes, and their buffers go back to the decoder.
-                let buffer = decoded.ConvertToContiguousBuffer()?;
-                let (mut data, mut len) = (std::ptr::null_mut(), 0);
-                buffer.Lock(&mut data, None, Some(&mut len))?;
-                let fresh = sample(std::slice::from_raw_parts(data, len as usize), offset + r.time - start, decoded.GetSampleDuration()?);
-                buffer.Unlock()?;
-                let fresh = fresh?;
-                if r.stream == picture {
-                    catch_up(&writer);
-                }
-                let target = if r.stream == picture { Some(writer.video) } else { writer.audio };
-                if let Some(target) = target {
-                    writer.sink.WriteSample(target, &fresh)?;
-                }
+            if r.stream != picture && r.time >= start {
+                put(r.stream, &decoded, r.time, unsafe { decoded.GetSampleDuration()? })?;
             }
         }
         offset += end - start;
@@ -863,6 +958,36 @@ mod decode_tests {
     }
 
     #[test]
+    fn merging_keeps_the_picture_after_the_sound_ends() {
+        startup().unwrap();
+        let f = Format { width: 320, height: 192, fps: 30, bitrate: 1_000_000 };
+        let id = std::process::id();
+        let dir = std::env::temp_dir();
+        let (a, out) = (dir.join(format!("screenrust-tail-in-{id}.mp4")), dir.join(format!("screenrust-tail-out-{id}.mp4")));
+        let writer = Writer::create(&a, f, true, false).unwrap();
+        let grey = vec![150u8; 320 * 192 * 3 / 2];
+        for i in 0..90 {
+            writer.video(&grey, i).unwrap();
+            // Half a second of sound under three seconds of picture.
+            if i < 15 {
+                writer.audio(&[100i16; 3200], i * 1600).unwrap();
+            }
+        }
+        writer.finish().unwrap();
+        merge(&[a.clone(), a.clone()], &out).unwrap();
+        let mut frames = 0;
+        decode_nv12(&out, 320, 192, |_, _| {
+            frames += 1;
+            Ok(())
+        })
+        .unwrap();
+        for p in [a, out] {
+            std::fs::remove_file(p).unwrap();
+        }
+        assert_eq!(frames, 180);
+    }
+
+    #[test]
     fn muted_copy_keeps_the_picture_and_drops_the_sound() {
         startup().unwrap();
         let f = Format { width: 320, height: 192, fps: 30, bitrate: 1_000_000 };
@@ -921,6 +1046,27 @@ mod decode_tests {
         std::fs::remove_file(a).unwrap();
         std::fs::remove_file(b).unwrap();
         assert!((length - 1.0).abs() < 0.2, "captioned clip is {length} s");
+    }
+
+    #[test]
+    fn captions_keep_the_time_of_skipped_frames() {
+        startup().unwrap();
+        let f = Format { width: 320, height: 192, fps: 30, bitrate: 1_000_000 };
+        let id = std::process::id();
+        let dir = std::env::temp_dir();
+        let (a, b) = (dir.join(format!("screenrust-still-in-{id}.mp4")), dir.join(format!("screenrust-still-out-{id}.mp4")));
+        let writer = Writer::create(&a, f, false, false).unwrap();
+        let grey = vec![150u8; 320 * 192 * 3 / 2];
+        for i in 0..12 {
+            writer.video(&grey, i * 10).unwrap(); // a still screen: 3 pictures a second for 4 s
+        }
+        writer.finish().unwrap();
+        export_captions(&a, &b, &[(0.0, 1.0), (2.0, 4.0)], &[("Hi".to_string(), 0.0, 1.0, 2)], true).unwrap();
+        let length = duration(&b).unwrap();
+        for p in [a, b] {
+            std::fs::remove_file(p).unwrap();
+        }
+        assert!((length - 2.7).abs() < 0.35, "captioned clip is {length} s of 3");
     }
 
     #[test]

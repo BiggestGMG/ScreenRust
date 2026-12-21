@@ -40,7 +40,7 @@ pub struct Settings {
     pub mute_key: hotkey::Combo,
     pub game_volume: u32, // percent
     pub mic_volume: u32,
-    pub exact: bool, // clips are re-encoded to exactly the chosen length
+    pub exact: bool, // clips begin exactly the chosen length ago, not at the keyframe before
     pub interface: u32, // size of text and buttons, percent of the Windows size
     pub window: [i32; 4], // last position and size; zero width means never saved
     pub maximized: bool,
@@ -82,8 +82,9 @@ impl Settings {
                 "video" => s.video = n != 0,
                 "replay" => s.replay = n != 0,
                 "length" if n < crate::video::CLIP_LENGTHS.len() => s.length = n,
-                "resolution" if n < crate::record::RESOLUTIONS.len() => s.resolution = n,
-                "rate" if n < crate::record::RATES.len() => s.rate = n,
+                // One past the list means the screen's own.
+                "resolution" if n <= crate::record::RESOLUTIONS.len() => s.resolution = n,
+                "rate" if n <= crate::record::RATES.len() => s.rate = n,
                 "monitor" if n < 8 => s.monitor = n as u32,
                 "limit_gb" if n > 0 && n <= 2000 => s.limit_gb = n,
                 "autoclean" => s.autoclean = n != 0,
@@ -231,6 +232,8 @@ mod tests {
             codec: 1, quality: 2, separate_mic: true, auto_update: false, countdown: false,
         };
         assert_eq!(Settings::parse(&s.text()), s);
+        let native = Settings { resolution: crate::record::RESOLUTIONS.len(), rate: crate::record::RATES.len(), ..s };
+        assert_eq!(Settings::parse(&native.text()), native);
         assert_eq!(Settings::parse("mode=99\ndelay=7\noutline_color=50\njunk"), Settings::parse(""));
     }
 }

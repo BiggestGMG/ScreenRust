@@ -1,9 +1,14 @@
 //! The global screenshot shortcut: any key, or any set of keys held together.
 //! RegisterHotKey only allows modifiers plus one key, so this uses a keyboard hook.
 //! The hook only compares held keys with the binding; nothing is logged or stored.
-use std::{cell::RefCell, ptr::null_mut};
+use std::{
+    ptr::null_mut,
+    sync::{Mutex, MutexGuard, atomic::{AtomicIsize, Ordering::Relaxed}, mpsc},
+};
 use windows_sys::Win32::{
-    Foundation::*, System::LibraryLoader::GetModuleHandleW, UI::Input::KeyboardAndMouse::*,
+    Foundation::*,
+    System::{LibraryLoader::GetModuleHandleW, Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST}},
+    UI::Input::KeyboardAndMouse::*,
     UI::WindowsAndMessaging::*,
 };
 
@@ -160,31 +165,45 @@ fn key_name(vk: u8) -> String {
     }
 }
 
-thread_local! {
-    static KEYS: RefCell<Keys> = RefCell::default();
-    static TARGET: std::cell::Cell<HWND> = const { std::cell::Cell::new(null_mut()) };
+static KEYS: Mutex<Keys> = Mutex::new(Keys {
+    bound: [[0; 6]; 4], held: Vec::new(), recording: false, recorded: Vec::new(), fired: None,
+});
+static TARGET: AtomicIsize = AtomicIsize::new(0);
+
+fn keys() -> MutexGuard<'static, Keys> {
+    KEYS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Install the hook on this thread. `target` gets WM_HOTKEY and WM_RECORDED.
+/// Start the hook on a thread of its own. Windows holds back every key press on the PC until
+/// the hook answers, so it must never wait for the window's work, or for a busy game.
+/// `target` gets WM_HOTKEY and WM_RECORDED.
 pub fn install(target: HWND, snip: Combo) -> bool {
-    TARGET.set(target);
+    TARGET.store(target as isize, Relaxed);
     bind(0, snip);
-    unsafe { !SetWindowsHookExW(WH_KEYBOARD_LL, Some(hook), GetModuleHandleW(std::ptr::null()), 0).is_null() }
+    let (ready, installed) = mpsc::channel();
+    std::thread::spawn(move || unsafe {
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+        let hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(hook), GetModuleHandleW(std::ptr::null()), 0);
+        let _ = ready.send(!hook.is_null());
+        // The hook is called from inside this wait. It ends with the process.
+        let mut msg: MSG = std::mem::zeroed();
+        while !hook.is_null() && GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {}
+    });
+    installed.recv().unwrap_or(false)
 }
 
 pub fn bind(which: usize, bound: Combo) {
-    KEYS.with_borrow_mut(|k| k.bound[which] = bound);
+    keys().bound[which] = bound;
 }
 
 pub fn record(on: bool) {
-    KEYS.with_borrow_mut(|k| {
-        k.recording = on;
-        k.recorded.clear();
-    });
+    let mut k = keys();
+    k.recording = on;
+    k.recorded.clear();
 }
 
 pub fn recording() -> bool {
-    KEYS.with_borrow(|k| k.recording)
+    keys().recording
 }
 
 unsafe extern "system" fn hook(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -193,7 +212,8 @@ unsafe extern "system" fn hook(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
             let event = &*(lp as *const KBDLLHOOKSTRUCT);
             let vk = event.vkCode as u8;
             let down = event.flags & LLKHF_UP == 0;
-            let action = KEYS.with_borrow_mut(|k| {
+            let action = {
+                let k = &mut *keys();
                 // A release can be missed (lock screen, UAC prompt), so drop keys that are up.
                 // Not while recording: swallowed keys never register as down.
                 if !k.recording && k.fired.is_none() {
@@ -201,7 +221,7 @@ unsafe extern "system" fn hook(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                 }
                 // 0xFF is the dummy key sent below.
                 if vk == 0xFF { Action::Pass } else { k.on_key(vk, down) }
-            });
+            };
             match action {
                 Action::Pass => {}
                 Action::Swallow => return 1,
@@ -211,14 +231,14 @@ unsafe extern "system" fn hook(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                         keybd_event(0xFF, 0, 0, 0);
                         keybd_event(0xFF, 0, KEYEVENTF_KEYUP, 0);
                     }
-                    PostMessageW(TARGET.get(), WM_HOTKEY, which, 0);
+                    PostMessageW(TARGET.load(Relaxed) as HWND, WM_HOTKEY, which, 0);
                     return 1;
                 }
                 Action::Recorded(c) => {
                     // 0 in wParam means cancelled; the combo travels in lParam.
                     let mut bytes = [0u8; 8];
                     bytes[..6].copy_from_slice(&c.unwrap_or_default());
-                    PostMessageW(TARGET.get(), WM_RECORDED, c.is_some() as usize, i64::from_le_bytes(bytes) as isize);
+                    PostMessageW(TARGET.load(Relaxed) as HWND, WM_RECORDED, c.is_some() as usize, i64::from_le_bytes(bytes) as isize);
                     if down {
                         return 1;
                     }
@@ -232,6 +252,26 @@ unsafe extern "system" fn hook(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Presses F24, which no program here uses. This thread does not answer messages meanwhile,
+    /// as when the window is busy, and the shortcut must still get through at once.
+    #[test]
+    #[ignore]
+    fn the_hook_works_while_the_window_is_busy() {
+        unsafe {
+            let class: Vec<u16> = "STATIC\0".encode_utf16().collect();
+            let window = CreateWindowExW(0, class.as_ptr(), std::ptr::null(), 0, 0, 0, 0, 0, HWND_MESSAGE, null_mut(), null_mut(), std::ptr::null());
+            assert!(install(window, combo(&[0x87])));
+            let began = std::time::Instant::now();
+            keybd_event(0x87, 0, 0, 0);
+            keybd_event(0x87, 0, KEYEVENTF_KEYUP, 0);
+            let took = began.elapsed();
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            let mut msg: MSG = std::mem::zeroed();
+            assert!(PeekMessageW(&mut msg, window, WM_HOTKEY, WM_HOTKEY, PM_REMOVE) != 0, "no shortcut");
+            assert!(took.as_millis() < 100, "the key press was held back for {took:?}");
+        }
+    }
 
     fn keys(bound: &[u8]) -> Keys {
         Keys { bound: [combo(bound), combo(&[0x77]), Combo::default(), Combo::default()], ..Default::default() }

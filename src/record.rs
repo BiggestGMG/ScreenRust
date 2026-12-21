@@ -43,7 +43,7 @@ pub struct Config {
     pub sound: bool,
     pub mic: bool,
     pub keep: u32,   // seconds the replay buffer holds
-    pub exact: bool, // re-encode clips so they are exactly `keep` long
+    pub exact: bool, // clips are exactly `keep` long, not back to the keyframe before
     pub favor_recording: bool, // otherwise the game gets the card and processor first
     pub monitor: u32,
     pub window: isize,   // 0 records the whole screen
@@ -87,16 +87,15 @@ pub struct Recorder {
 
 impl Recorder {
     /// `report` is called from the capture thread.
-    pub fn start(config: Config, folder: PathBuf, temp: PathBuf, report: impl Fn(Event) + Clone + Send + 'static) -> Recorder {
+    pub fn start(config: Config, folder: PathBuf, report: impl Fn(Event) + Clone + Send + 'static) -> Recorder {
         let (send, receive) = channel();
         let thread = std::thread::spawn(move || {
             unsafe {
                 let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
             }
-            if let Err(e) = run(config, &folder, &temp, &receive, &report) {
+            if let Err(e) = run(config, &folder, &receive, &report) {
                 report(Event::Failed(format!("Recording stopped: {}", e.message())));
             }
-            let _ = std::fs::remove_dir_all(&temp);
         });
         Recorder { send, thread: Some(thread) }
     }
@@ -122,117 +121,32 @@ impl Drop for Recorder {
 
 // ---------------------------------------------------------------- picture
 
-/// Make an exact clip by re-encoding only the frames before the first keyframe inside it
-/// (about a second) and copying the rest untouched.
-#[allow(clippy::too_many_arguments)]
-fn splice(
-    video: &[Packet], audio: &[Packet], mic: &[Packet], kinds: &(Kind, Option<Kind>, Option<Kind>), format: Format,
-    t0: i64, end: i64, out: &Path, temp: &Path,
-) -> Result<()> {
-    let empty = windows::core::Error::empty;
-    let first = video.first().ok_or_else(empty)?.time;
-    let next = video.iter().position(|p| p.key && p.time > t0).ok_or_else(empty)?;
-    let head = temp.join("head.mp4");
-    let mut muxer = Muxer::create(&head, &kinds.0.0, None, None, first)?;
-    for p in &video[..next] {
-        muxer.video(p.clone())?;
+/// Let the clip begin exactly at `t0`, though a video can only start on a keyframe. The pictures
+/// before the cut stay, because later ones are built on them, but all of them pass within half a
+/// frame. Nothing is decoded or encoded, so this costs nothing and works in every player.
+fn hurry(video: &mut [Packet], t0: i64, step: i64) {
+    // The clip opens with the picture nearest the cut, so the rest is at least half a frame away.
+    let early = video.iter().take_while(|p| p.time <= t0 + step / 2).count();
+    for (i, p) in video[..early].iter_mut().enumerate() {
+        p.time = t0 + step / 2 * i as i64 / early as i64;
     }
-    muxer.finish(video[next].time)?;
-
-    let mut encoder = Video::standalone(format, encoder::codec_of(&kinds.0.0))?;
-    let mut packets = Vec::new();
-    let step = SECOND / format.fps as i64;
-    let mut shown: Option<Vec<u8>> = None; // the picture on screen at the cut
-    let mut started = false;
-    let mut feed = |encoder: &mut Video, packets: &mut Vec<Packet>, picture: &[u8], time: i64| -> Result<()> {
-        encoder.encode(encoder::memory_frame(picture, time, step)?, !started, packets)?;
-        started = true;
-        Ok(())
-    };
-    media::decode_nv12(&head, format.width, format.height, |time, picture| {
-        let time = first + time;
-        // Times are rounded on the way through the file; half a frame absorbs that.
-        if time <= t0 + step / 2 {
-            shown = Some(picture.to_vec());
-            return Ok(());
-        }
-        if let Some(before) = shown.take() {
-            feed(&mut encoder, &mut packets, &before, t0)?;
-        }
-        feed(&mut encoder, &mut packets, picture, time)
-    })?;
-    if let Some(before) = shown.take() {
-        feed(&mut encoder, &mut packets, &before, t0)?;
-    }
-    encoder.drain(&mut packets)?;
-    let _ = std::fs::remove_file(&head);
-    if packets.is_empty() || encoder::header(&encoder.output_type()?) != encoder::header(&kinds.0.0) {
-        return Err(empty()); // the streams would not play as one
-    }
-
-    let mut muxer = Muxer::create(out, &kinds.0.0, kinds.1.as_ref().map(|k| &k.0), kinds.2.as_ref().map(|k| &k.0), t0)?;
-    for p in packets.into_iter().chain(video[next..].iter().cloned()) {
-        muxer.video(p)?;
-    }
-    for p in audio.iter().filter(|p| p.time >= t0) {
-        muxer.audio(p)?;
-    }
-    for p in mic.iter().filter(|p| p.time >= t0) {
-        muxer.mic(p)?;
-    }
-    muxer.finish(end)?;
-    // Play across the join once before trusting it.
-    let seam = (video[next].time - t0) as f64 / SECOND as f64;
-    media::thumbnail(out, seam + 0.05, 64, 36)?;
-    let length = media::duration(out)?;
-    if (length - (end - t0) as f64 / SECOND as f64).abs() > 0.2 {
-        return Err(empty());
-    }
-    Ok(())
 }
 
-/// Write the packets as a clip; for an exact one, trim to the last `exact` seconds.
-#[allow(clippy::too_many_arguments)]
+/// Write the packets as a clip that begins at `start`.
 fn save(
-    video: Vec<Packet>, audio: Vec<Packet>, mic: Vec<Packet>, kinds: (Kind, Option<Kind>, Option<Kind>), end: i64,
-    out: &Path, exact: Option<f64>, temp: &Path, format: Format,
+    video: Vec<Packet>, audio: &[Packet], mic: &[Packet], kinds: &(Kind, Option<Kind>, Option<Kind>), start: i64, end: i64, out: &Path,
 ) -> Result<()> {
-    if let Some(keep) = exact {
-        let t0 = end - (keep * SECOND as f64) as i64;
-        if video.first().is_some_and(|p| p.time < t0) {
-            let joined = splice(&video, &audio, &mic, &kinds, format, t0, end, out, temp);
-            if cfg!(test) {
-                println!("exact cut: {}", if joined.is_ok() { "one second re-encoded" } else { "re-encoding it all" });
-            }
-            if joined.is_ok() {
-                return Ok(());
-            }
-            let _ = std::fs::remove_file(out);
-        }
-    }
-    let start = video.first().map_or(0, |p| p.time);
-    let joined = if exact.is_some() { temp.join(out.file_name().unwrap_or_default()) } else { out.to_path_buf() };
-    let mut muxer = Muxer::create(&joined, &kinds.0.0, kinds.1.as_ref().map(|k| &k.0), kinds.2.as_ref().map(|k| &k.0), start)?;
+    let mut muxer = Muxer::create(out, &kinds.0.0, kinds.1.as_ref().map(|k| &k.0), kinds.2.as_ref().map(|k| &k.0), start)?;
     for p in video {
         muxer.video(p)?;
     }
-    for p in &audio {
+    for p in audio.iter().filter(|p| p.time >= start) {
         muxer.audio(p)?;
     }
-    for p in &mic {
+    for p in mic.iter().filter(|p| p.time >= start) {
         muxer.mic(p)?;
     }
-    muxer.finish(end)?;
-    if let Some(keep) = exact {
-        let length = (end - start) as f64 / SECOND as f64;
-        if length > keep + 0.05 {
-            media::export(&joined, out, length - keep, length, media::Target::Same, true)?;
-        } else {
-            std::fs::copy(&joined, out).map_err(|_| windows::core::Error::empty())?;
-        }
-        let _ = std::fs::remove_file(joined);
-    }
-    Ok(())
+    muxer.finish(end)
 }
 
 /// A media type handed to the save thread.
@@ -486,12 +400,38 @@ fn pipeline(screen: &Screen, format: Format, codec: Codec) -> Result<Pipeline> {
     Ok(Pipeline { video: Video::new(None, format, Codec::H264)?, pool: None, codec: Codec::H264 })
 }
 
+/// What must be finished however the capture ends.
+#[derive(Default)]
+struct Unfinished {
+    session: Option<(Muxer, PathBuf)>, // a manual recording, written as it happens
+    saving: Vec<JoinHandle<()>>,
+    now: i64,
+}
+
 fn run(
-    config: Config, folder: &Path, temp: &Path, commands: &Receiver<Command>, report: &(impl Fn(Event) + Clone + Send + 'static),
+    config: Config, folder: &Path, commands: &Receiver<Command>, report: &(impl Fn(Event) + Clone + Send + 'static),
+) -> Result<()> {
+    let mut left = Unfinished::default();
+    let result = capture(config, folder, commands, report, &mut left);
+    // Only an error leaves a recording open, such as a graphics driver that restarted.
+    // Without its ending the file would not play.
+    if let Some((muxer, out)) = left.session.take()
+        && muxer.finish(left.now).is_ok()
+    {
+        report(Event::Saved(out));
+    }
+    for t in left.saving {
+        let _ = t.join();
+    }
+    result
+}
+
+fn capture(
+    config: Config, folder: &Path, commands: &Receiver<Command>, report: &(impl Fn(Event) + Clone + Send + 'static),
+    left: &mut Unfinished,
 ) -> Result<()> {
     media::startup()?;
-    let _ = std::fs::remove_dir_all(temp);
-    std::fs::create_dir_all(temp).and_then(|()| std::fs::create_dir_all(folder))?;
+    std::fs::create_dir_all(folder)?;
     let monitors = gpu::monitors();
     // A monitor that has been unplugged falls back to the main one.
     let index = if (config.monitor as usize) < monitors.len() { config.monitor } else { 0 };
@@ -552,9 +492,10 @@ fn run(
 
     let keep = config.keep as i64 * SECOND;
     let frame_time = SECOND / fps as i64;
+    // Not a multiple of the rounded frame time: over hours the sound would drift from the picture.
+    let moment = |frames: u64| frames as i64 * SECOND / fps as i64;
     let mut ring = Ring::default();
-    let mut session: Option<(Muxer, PathBuf)> = None; // a manual recording, written as it happens
-    let mut saving: Vec<JoinHandle<()>> = Vec::new();
+    let Unfinished { session, saving, now } = left;
     let mut title = String::new(); // the game being played when a recording stops
     let mut frames = 0u64; // ticks of the clock, whether or not a picture was encoded
     let mut samples = 0u64;
@@ -567,14 +508,18 @@ fn run(
     let step = Duration::from_secs_f64(1.0 / fps as f64);
     let mut next = Instant::now();
 
+    // Both wait for the encoder's first packet, which a new recorder or a new size has yet to give.
+    let (mut clip, mut start) = (None, false);
+
     loop {
-        let (mut clip, mut start, mut stop, mut quit) = (None, false, false, false);
+        let (mut stop, mut quit) = (false, false);
         for command in commands.try_iter() {
             match command {
                 Command::Clip(name) => clip = Some(name),
                 Command::Start => start = true,
                 Command::Stop(name) => {
                     stop = true;
+                    start = false;
                     title = name;
                 }
                 Command::Quit => quit = true,
@@ -606,7 +551,9 @@ fn run(
                 Some((size, since)) if size == wanted => Some((size, since)),
                 _ => Some((wanted, Instant::now())),
             };
-            if let Some((size, since)) = resizing
+            // A clip asked for just now still gets the pictures of the old size.
+            if clip.is_none()
+                && let Some((size, since)) = resizing
                 && since.elapsed() >= Duration::from_secs(1)
             {
                 let mut last = Vec::new();
@@ -631,15 +578,17 @@ fn run(
                 resizing = None;
                 if let Some((muxer, out)) = session.take() {
                     // One file cannot change size: keep what exists and start another.
-                    let _ = muxer.finish(frames as i64 * frame_time);
-                    report(Event::Saved(out));
-                    start = true;
+                    report(match muxer.finish(moment(frames)) {
+                        Ok(()) => Event::Saved(out),
+                        Err(e) => Event::Failed(format!("Could not save the video: {}", e.message())),
+                    });
+                    start = !stop; // stopped in this very moment: it is over
                 }
             }
         }
         if due > 0 {
             frames += due as u64;
-            let time = (frames - 1) as i64 * frame_time;
+            let time = moment(frames - 1);
             // Nothing is encoded for a still screen, except a keyframe every second.
             let keyframe = time - last_key >= SECOND;
             if (changed || keyframe) && video.ready() {
@@ -702,27 +651,31 @@ fn run(
         video.poll(&mut pictures)?;
         for mut p in pictures.drain(..) {
             p.epoch = epoch;
-            if let Some((muxer, _)) = &mut session {
+            if let Some((muxer, _)) = session {
                 muxer.video(p.clone())?;
             }
             ring.video.push_back(p);
         }
         for p in sounds.drain(..) {
-            if let Some((muxer, _)) = &mut session {
+            if let Some((muxer, _)) = session {
                 muxer.audio(&p)?;
             }
             ring.audio.push_back(p);
         }
         for p in mic_sounds.drain(..) {
-            if let Some((muxer, _)) = &mut session {
+            if let Some((muxer, _)) = session {
                 muxer.mic(&p)?;
             }
             ring.mic.push_back(p);
         }
-        let now = frames as i64 * frame_time;
+        *now = moment(frames);
+        let now = *now;
         ring.trim(now, keep);
 
-        if start && session.is_none() && !ring.video.is_empty() {
+        start &= session.is_none();
+        let playable = ring.video.back().is_some_and(|p| p.epoch == epoch);
+        if start && playable {
+            start = false;
             // Begin on the newest keyframe, so the file opens with a whole picture.
             let first = ring.current();
             let from = ring.video.iter().skip(first).rposition(|p| p.key).map_or(first, |i| i + first);
@@ -743,26 +696,31 @@ fn run(
             for p in ring.mic.iter().filter(|p| p.time >= begins) {
                 muxer.mic(p)?;
             }
-            session = Some((muxer, out));
+            *session = Some((muxer, out));
         }
-        if let Some(name) = clip
-            && !ring.video.is_empty()
-        {
-            let (pictures, audio, mic) = ring.last(now, keep);
+        if playable && let Some(name) = clip.take() {
+            let (mut pictures, audio, mic) = ring.last(now, keep);
+            let mut from = pictures.first().map_or(0, |p| p.time);
+            if config.exact && from < now - keep {
+                from = now - keep;
+                hurry(&mut pictures, from, frame_time);
+            }
             let kinds = (
                 Kind(video.output_type()?),
                 sound.as_ref().map(Audio::output_type).transpose()?.map(Kind),
                 mic_sound.as_ref().map(Audio::output_type).transpose()?.map(Kind),
             );
             let out = folder.join(media::file_name(&name, "Clip"));
-            let exact = config.exact.then_some(config.keep as f64);
-            let (temp, report) = (temp.to_path_buf(), report.clone());
+            let report = report.clone();
             // Off the capture thread, and behind the game in the scheduler's queue.
             saving.push(std::thread::spawn(move || {
                 unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
-                match save(pictures, audio, mic, kinds, now, &out, exact, &temp, format) {
+                match save(pictures, &audio, &mic, &kinds, from, now, &out) {
                     Ok(()) => report(Event::Saved(out)),
-                    Err(e) => report(Event::Failed(format!("Could not save the video: {}", e.message()))),
+                    Err(e) => {
+                        let _ = std::fs::remove_file(&out); // unfinished, it would not play
+                        report(Event::Failed(format!("Could not save the video: {}", e.message())));
+                    }
                 }
             }));
         }
@@ -783,9 +741,6 @@ fn run(
         }
         wait_for(next);
     }
-    for t in saving {
-        let _ = t.join();
-    }
     if cfg!(test) {
         println!(
             "{width}x{height}: {:.1} pictures encoded a second (of {fps}), replay buffer {} KB",
@@ -798,6 +753,54 @@ fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every picture has its own brightness, so the file itself shows where the clip begins.
+    #[test]
+    fn an_exact_clip_begins_at_the_cut_without_encoding() {
+        media::startup().unwrap();
+        let f = Format { width: 640, height: 368, fps: 30, bitrate: 2_000_000 };
+        let step = SECOND / 30;
+        let mut encoder = Video::new(None, f, Codec::H264).unwrap();
+        let mut packets = Vec::new();
+        for i in 0..90 {
+            let mut nv12 = vec![20 + i as u8 * 2; 640 * 368];
+            nv12.resize(640 * 368 * 3 / 2, 128);
+            encoder.encode(encoder::memory_frame(&nv12, i * step, step).unwrap(), i % 30 == 0, &mut packets).unwrap();
+        }
+        encoder.drain(&mut packets).unwrap();
+        let kinds = (Kind(encoder.output_type().unwrap()), None, None);
+        let out = std::env::temp_dir().join(format!("screenrust-cut-{}.mp4", std::process::id()));
+        let cut = 45 * step + step / 3; // between two pictures, half way between two keyframes
+        let mut video = packets.split_off(30);
+        for near in [cut, 45 * step - 400, 45 * step] {
+            let mut v = video.clone();
+            hurry(&mut v, near, step);
+            // Each keeps some length: players differ on pictures without any.
+            assert!(v[0].time == near && v.windows(2).all(|w| w[1].time - w[0].time > SECOND / 30_000), "{near}");
+        }
+        hurry(&mut video, cut, step);
+        save(video, &[], &[], &kinds, cut, 90 * step, &out).unwrap();
+        let length = media::duration(&out).unwrap();
+        let mut seen = Vec::new();
+        media::decode_nv12(&out, 640, 368, |time, picture| {
+            seen.push((time, (picture[640 * 180 + 320] as i64 - 20 + 1) / 2));
+            Ok(())
+        })
+        .unwrap();
+        match std::env::var_os("KEEP") {
+            Some(to) => std::fs::rename(&out, to).unwrap(),
+            None => std::fs::remove_file(&out).unwrap(),
+        }
+        // The pictures before the cut are in the file, but readers here see one opening picture.
+        assert_eq!((seen.len(), seen[0].0), (45, 0), "{seen:?}");
+        assert!((length - 44.667 / 30.0).abs() < 0.01, "{length} s");
+        // What shows at a moment is the last picture that began before it.
+        let at = |t: i64| seen.iter().rev().find(|p| p.0 <= t).unwrap().1;
+        for i in 0..44 {
+            assert!((at(step * i + step * 5 / 6) - (46 + i)).abs() <= 1, "{i}: {seen:?}");
+        }
+        assert!((at(step / 2) - 45).abs() <= 1, "{seen:?}");
+    }
 
     #[test]
     fn only_real_size_changes_make_a_new_video() {
@@ -867,12 +870,9 @@ mod tests {
     }
 }
 
+    /// Processor time this process has used.
 #[cfg(test)]
-mod live {
-    use super::*;
-    use std::sync::{Arc, Mutex};
-
-    fn cpu_seconds() -> f64 {
+pub fn cpu_seconds() -> f64 {
         use windows_sys::Win32::System::Threading::*;
         unsafe {
             let mut t = [std::mem::zeroed(); 4];
@@ -882,6 +882,11 @@ mod live {
             (ticks(t[2]) + ticks(t[3])) as f64 / 1e7
         }
     }
+
+#[cfg(test)]
+mod live {
+    use super::*;
+    use std::sync::Arc;
 
     fn pick_window() -> isize {
         std::env::var("WINDOW").ok().and_then(|v| v.parse().ok()).unwrap_or(0)
@@ -904,10 +909,10 @@ mod live {
         let out = PathBuf::from(std::env::var_os("SCREENRUST_TEST_DIR").expect("SCREENRUST_TEST_DIR"));
         let pick = |name: &str, fallback| std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(fallback);
         let config = Config { resolution: pick("RES", 2), rate: pick("FPS", 2), sound: true, mic: false, keep: 10, exact: std::env::var_os("INSTANT").is_none(), favor_recording: false, monitor: 0, window: pick_window(), app_sound: std::env::var_os("APP").is_some(), codec: pick("CODEC", 0), quality: pick("QUALITY", 0), separate_mic: false };
-        let events = Arc::new(Mutex::new(Vec::new()));
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
         let seen = events.clone();
         let cpu = cpu_seconds();
-        let recorder = Recorder::start(config, out.clone(), out.join("temp"), move |e| {
+        let recorder = Recorder::start(config, out.clone(), move |e| {
             seen.lock().unwrap().push(match e {
                 Event::Saved(p) => Ok(p),
                 Event::Failed(m) => Err(m),
