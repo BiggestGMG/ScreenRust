@@ -188,21 +188,6 @@ fn read_combo(value: &str, combo: &mut hotkey::Combo) {
 
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 
-/// Whether this is Windows 11 or newer. Only it can hide the capture border.
-pub fn windows_11() -> bool {
-    let key = wide(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion");
-    let name = wide("CurrentBuildNumber");
-    let mut text = [0u16; 32];
-    let mut size = (text.len() * 2) as u32;
-    let read = unsafe {
-        RegGetValueW(
-            HKEY_LOCAL_MACHINE, key.as_ptr(), name.as_ptr(), RRF_RT_REG_SZ,
-            null_mut(), text.as_mut_ptr().cast(), &mut size,
-        ) == 0
-    };
-    read && String::from_utf16_lossy(&text).trim_end_matches('\0').parse::<u32>().is_ok_and(|build| build >= 22_000)
-}
-
 pub fn starts_with_windows() -> bool {
     unsafe {
         RegGetValueW(

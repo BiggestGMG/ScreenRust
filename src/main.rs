@@ -1587,7 +1587,7 @@ fn command(id: i32) {
             video::tick_badge();
         }
         BORDER => {
-            if !settings::windows_11() {
+            if !gpu::windows_11() {
                 // The OS draws it; there is no Windows 10 way to hide it.
                 message("Windows 10 always draws this border around a captured window. Only Windows 11 can hide it.", MB_ICONINFORMATION);
             } else {

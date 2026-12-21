@@ -77,6 +77,7 @@ fn mic_volume() -> u32 {
 pub enum Event {
     Saved(PathBuf),
     Failed(String),
+    Warning(String),
 }
 
 pub struct Recorder {
@@ -505,6 +506,11 @@ fn run(
     let fps = RATES.get(config.rate).copied().unwrap_or(monitor.hz.max(15));
     let mut format = Format { width, height, fps, bitrate: bitrate(height, fps, quality) };
     let mut screen = Screen::new(index, config.window, (width, height), fps)?;
+    if screen.cropping() {
+        report(Event::Warning(
+            "Recording the window by cutting it out of the screen, because Windows 10 always draws a border around a captured window. Keep the window in front: anything that covers it will show in the clip.".into(),
+        ));
+    }
     let mut epoch = 0u32; // changes with the video's size
     let mut resizing: Option<((u32, u32), Instant)> = None; // a new size, and since when
     // Game first by default: when the card is full, the recording drops frames, not the game.
@@ -905,6 +911,7 @@ mod live {
             seen.lock().unwrap().push(match e {
                 Event::Saved(p) => Ok(p),
                 Event::Failed(m) => Err(m),
+                Event::Warning(_) => return, // a note, not a result
             });
         });
         std::thread::sleep(Duration::from_secs(16));

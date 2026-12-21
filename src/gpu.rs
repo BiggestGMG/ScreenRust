@@ -78,10 +78,55 @@ fn capture_item(window: isize) -> Result<GraphicsCaptureItem> {
     unsafe { interop.CreateForWindow(HWND(window as *mut _)) }
 }
 
+/// Whether this is Windows 11 or newer. Only it can hide the capture border.
+pub fn windows_11() -> bool {
+    use windows_sys::Win32::System::Registry::*;
+    let key = crate::gfx::wide(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion");
+    let name = crate::gfx::wide("CurrentBuildNumber");
+    let mut text = [0u16; 32];
+    let mut size = (text.len() * 2) as u32;
+    let read = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE, key.as_ptr(), name.as_ptr(), RRF_RT_REG_SZ,
+            std::ptr::null_mut(), text.as_mut_ptr().cast(), &mut size,
+        ) == 0
+    };
+    read && String::from_utf16_lossy(&text).trim_end_matches('\0').parse::<u32>().is_ok_and(|build| build >= 22_000)
+}
+
 /// Current size of a window as it would be captured.
 pub fn window_size(window: isize) -> Result<(u32, u32)> {
     let size = capture_item(window)?.Size()?;
     Ok((size.Width.max(2) as u32, size.Height.max(2) as u32))
+}
+
+/// The visible frame of a window on screen: left, top, right, bottom.
+/// The invisible resize borders are left out.
+fn visible_rect(window: isize) -> Option<(i32, i32, i32, i32)> {
+    let hwnd = window as windows_sys::Win32::Foundation::HWND;
+    let mut r: windows_sys::Win32::Foundation::RECT = unsafe { std::mem::zeroed() };
+    let got = unsafe {
+        windows_sys::Win32::Graphics::Dwm::DwmGetWindowAttribute(
+            hwnd, windows_sys::Win32::Graphics::Dwm::DWMWA_EXTENDED_FRAME_BOUNDS as u32,
+            (&raw mut r).cast(), size_of::<windows_sys::Win32::Foundation::RECT>() as u32,
+        )
+    };
+    if got != 0 && unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetWindowRect(hwnd, &raw mut r) } == 0 {
+        return None;
+    }
+    Some((r.left, r.top, r.right, r.bottom))
+}
+
+/// The part of `monitor` a window sits on, in the monitor's own coordinates.
+fn window_on_monitor(window: isize, monitor: &Monitor) -> Option<RECT> {
+    let (left, top, right, bottom) = visible_rect(window)?;
+    let area = RECT {
+        left: left.max(monitor.left) - monitor.left,
+        top: top.max(monitor.top) - monitor.top,
+        right: right.min(monitor.left + monitor.width as i32) - monitor.left,
+        bottom: bottom.min(monitor.top + monitor.height as i32) - monitor.top,
+    };
+    (area.right > area.left && area.bottom > area.top).then_some(area)
 }
 
 /// Largest rectangle with `content`'s shape, centred in `frame`.
@@ -105,6 +150,7 @@ pub struct Screen {
     size: (u32, u32), // of the video
     fps: u32,
     pointer: (isize, i32, i32), // as last drawn
+    crop: Option<isize>,       // a window recorded by cutting it out of the screen
 }
 
 fn texture(
@@ -240,15 +286,32 @@ impl Screen {
     }
 
     /// `size` is the video's width and height. `window` 0 records monitor `output_index`.
-    pub fn new(output_index: u32, window: isize, size: (u32, u32), fps: u32) -> Result<Screen> {
-        let monitor = monitors()
-            .into_iter()
-            .nth(output_index as usize)
-            .ok_or_else(windows::core::Error::empty)?;
+    pub fn new(mut output_index: u32, window: isize, size: (u32, u32), fps: u32) -> Result<Screen> {
+        let monitors = monitors();
+        // Windows 10 always draws its capture border around a window. Cutting the window
+        // out of the screen has no border, so that is used when the border is unwanted.
+        let crop = (window != 0 && !CAPTURE_BORDER.load(std::sync::atomic::Ordering::Relaxed) && !windows_11())
+            .then_some(window);
+        if let Some(w) = crop
+            && let Some((left, top, right, bottom)) = visible_rect(w)
+        {
+            // The monitor the window is on, not the one picked in the menu.
+            let center = ((left + right) / 2, (top + bottom) / 2);
+            if let Some(i) = monitors.iter().position(|m| {
+                center.0 >= m.left && center.1 >= m.top && center.0 < m.left + m.width as i32 && center.1 < m.top + m.height as i32
+            }) {
+                output_index = i as u32;
+            }
+        }
+        let monitor = monitors.into_iter().nth(output_index as usize).ok_or_else(windows::core::Error::empty)?;
         let (device, context) = Self::device()?;
         let mut canvas = (monitor.width, monitor.height);
         let mut content = canvas;
-        let feed = if window == 0 {
+        let feed = if let Some(w) = crop {
+            // The screen holds the window, so the picture is cut out of it.
+            content = window_on_monitor(w, &monitor).map_or(canvas, |a| ((a.right - a.left) as u32, (a.bottom - a.top) as u32));
+            Feed::Desktop(None)
+        } else if window == 0 {
             Feed::Desktop(None)
         } else {
             content = window_size(window)?;
@@ -277,8 +340,8 @@ impl Screen {
             ));
         }
         let mut screen =
-            Screen { device, context, output_index, monitor, feed, canvas, content, latest, processor, size, fps, pointer: (0, 0, 0) };
-        if window == 0 {
+            Screen { device, context, output_index, monitor, feed, canvas, content, latest, processor, size, fps, pointer: (0, 0, 0), crop };
+        if matches!(screen.feed, Feed::Desktop(_)) {
             screen.connect()?;
         }
         Ok(screen)
@@ -334,6 +397,11 @@ impl Screen {
         self.processor.is_some()
     }
 
+    /// Whether the window is being recorded by cutting it out of the screen.
+    pub fn cropping(&self) -> bool {
+        self.crop.is_some()
+    }
+
     fn connect(&mut self) -> Result<()> {
         unsafe {
             let adapter = self.device.cast::<IDXGIDevice>()?.GetAdapter()?;
@@ -369,6 +437,14 @@ impl Screen {
                 fresh
             }
             Feed::Desktop(duplication) => {
+                if let Some(window) = self.crop {
+                    // Follow the window as it moves or resizes. Off screen or minimized:
+                    // keep the last picture, as window capture does.
+                    match window_on_monitor(window, &self.monitor) {
+                        Some(area) => self.content = ((area.right - area.left) as u32, (area.bottom - area.top) as u32),
+                        None => return false,
+                    }
+                }
                 // A resolution change, UAC prompt or full-screen switch drops the duplication.
                 let Some(duplication) = duplication.clone() else {
                     let _ = self.connect();
@@ -423,6 +499,14 @@ impl Screen {
                 let area = RECT { left: 0, top: 0, right: self.content.0 as i32, bottom: self.content.1 as i32 };
                 let (left, top, right, bottom) = letterbox(self.content, self.size);
                 p.video.VideoProcessorSetStreamSourceRect(&p.processor, 0, BOOL(1), Some(&area));
+                p.video.VideoProcessorSetStreamDestRect(&p.processor, 0, BOOL(1), Some(&RECT { left, top, right, bottom }));
+            }
+            if let Some(window) = self.crop
+                && let Some(area) = window_on_monitor(window, &self.monitor)
+            {
+                // Only the window's part of the screen goes into the video.
+                p.video.VideoProcessorSetStreamSourceRect(&p.processor, 0, BOOL(1), Some(&area));
+                let (left, top, right, bottom) = letterbox(self.content, self.size);
                 p.video.VideoProcessorSetStreamDestRect(&p.processor, 0, BOOL(1), Some(&RECT { left, top, right, bottom }));
             }
 
