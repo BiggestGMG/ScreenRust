@@ -15,8 +15,21 @@ thread_local! {
     static TEXT: RefCell<String> = const { RefCell::new(String::new()) };
 }
 
+/// The clip sound, decoded once from the MP3 kept in the exe.
+static CLIP_SOUND: std::sync::OnceLock<Option<Vec<u8>>> = std::sync::OnceLock::new();
+
 pub fn play_sound() {
-    unsafe { PlaySoundW(wide("SystemAsterisk").as_ptr(), null_mut(), SND_ALIAS | SND_ASYNC) };
+    let wav = CLIP_SOUND.get_or_init(|| crate::media::wav_of(include_bytes!("../assets/clip.mp3")));
+    unsafe {
+        match wav {
+            Some(wav) => {
+                PlaySoundW(wav.as_ptr().cast(), null_mut(), SND_MEMORY | SND_ASYNC | SND_NODEFAULT);
+            }
+            None => {
+                PlaySoundW(wide("SystemAsterisk").as_ptr(), null_mut(), SND_ALIAS | SND_ASYNC);
+            }
+        }
+    }
 }
 
 /// Show `text` at the top right of the monitor `over` is on.

@@ -309,6 +309,60 @@ pub fn decode_nv12(path: &Path, width: u32, height: u32, mut frame: impl FnMut(i
     }
 }
 
+/// A WAV file around 16-bit PCM, for PlaySound.
+fn wav(rate: u32, channels: u16, bits: u16, pcm: &[u8]) -> Vec<u8> {
+    let block = channels * bits / 8;
+    let mut out = Vec::with_capacity(pcm.len() + 44);
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&(pcm.len() as u32 + 36).to_le_bytes());
+    out.extend_from_slice(b"WAVEfmt ");
+    out.extend_from_slice(&16u32.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    out.extend_from_slice(&channels.to_le_bytes());
+    out.extend_from_slice(&rate.to_le_bytes());
+    out.extend_from_slice(&(rate * block as u32).to_le_bytes());
+    out.extend_from_slice(&block.to_le_bytes());
+    out.extend_from_slice(&bits.to_le_bytes());
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&(pcm.len() as u32).to_le_bytes());
+    out.extend_from_slice(pcm);
+    out
+}
+
+/// Decode a sound kept in memory (MP3 and friends) into a WAV, or None.
+/// The media stack reads files, so the bytes go through a short-lived temp file.
+pub fn wav_of(encoded: &[u8]) -> Option<Vec<u8>> {
+    startup().ok()?;
+    let temp = std::env::temp_dir().join(format!("ScreenRust-sound-{}.bin", std::process::id()));
+    std::fs::write(&temp, encoded).ok()?;
+    let pcm = (|| -> Option<Vec<u8>> {
+        let source = reader(&temp, false).ok()?;
+        let wanted = audio_type(&MFAudioFormat_PCM).ok()?;
+        unsafe {
+            wanted.SetUINT32(&MF_MT_AUDIO_BLOCK_ALIGNMENT, 4).ok()?;
+            source.SetCurrentMediaType(AUDIO, None, &wanted).ok()?;
+        }
+        let mut pcm = Vec::new();
+        loop {
+            let r = read(&source, AUDIO).ok()?;
+            if let Some(sample) = r.sample {
+                let buffer = unsafe { sample.ConvertToContiguousBuffer() }.ok()?;
+                let (mut data, mut len) = (std::ptr::null_mut(), 0);
+                unsafe { buffer.Lock(&mut data, None, Some(&mut len)) }.ok()?;
+                pcm.extend_from_slice(unsafe { std::slice::from_raw_parts(data, len as usize) });
+                unsafe { buffer.Unlock() }.ok()?;
+            }
+            if r.flags & END != 0 {
+                break;
+            }
+        }
+        Some(pcm)
+    })();
+    let _ = std::fs::remove_file(&temp);
+    let pcm = pcm.filter(|p| !p.is_empty())?;
+    Some(wav(RATE, 2, 16, &pcm))
+}
+
 /// Length in seconds.
 pub fn duration(path: &Path) -> Result<f64> {
     let reader = reader(path, false)?;
@@ -797,6 +851,25 @@ mod decode_tests {
         std::fs::remove_file(a).unwrap();
         std::fs::remove_file(b).unwrap();
         assert!((length - 1.0).abs() < 0.2, "captioned clip is {length} s");
+    }
+
+    #[test]
+    fn a_wav_wraps_pcm_with_its_format() {
+        let out = wav(48_000, 2, 16, &[1, 2, 3, 4]);
+        assert_eq!(&out[..4], b"RIFF");
+        assert_eq!(&out[8..16], b"WAVEfmt ");
+        assert_eq!(u16::from_le_bytes(out[22..24].try_into().unwrap()), 2); // channels
+        assert_eq!(u32::from_le_bytes(out[24..28].try_into().unwrap()), 48_000);
+        assert_eq!(u32::from_le_bytes(out[40..44].try_into().unwrap()), 4); // data length
+        assert_eq!(&out[44..], [1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn the_clip_sound_decodes_to_a_wav() {
+        startup().unwrap();
+        let wav = wav_of(include_bytes!("../assets/clip.mp3")).expect("a decodable sound");
+        assert_eq!(&wav[..4], b"RIFF");
+        assert!(wav.len() > 44);
     }
 
     #[test]

@@ -262,10 +262,8 @@ impl Screen {
                 &shared, DirectXPixelFormat::B8G8R8A8UIntNormalized, 2, room,
             )?;
             let session = pool.CreateCaptureSession(&item)?;
-            // The yellow border is only a hint, and Windows 11 can drop it.
-            if !CAPTURE_BORDER.load(std::sync::atomic::Ordering::Relaxed) {
-                let _ = session.SetIsBorderRequired(false);
-            }
+            // The yellow border is only a hint; Windows 11 can drop it, Windows 10 cannot.
+            let _ = session.SetIsBorderRequired(CAPTURE_BORDER.load(std::sync::atomic::Ordering::Relaxed));
             session.StartCapture()?;
             Feed::Window { pool, session }
         };

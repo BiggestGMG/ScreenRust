@@ -1097,7 +1097,7 @@ fn more_menu() {
         sub("Computer sound volume", choices(volumes(GAME_VOLUME, s.game_volume))),
         sub("Mic volume", choices(volumes(MIC_VOLUME, s.mic_volume))),
         sub("The last-clip timer", choices(badges)),
-        item(BORDER, "Show the border around the recorded window", s.capture_border),
+        item(BORDER, "Show the border around the recorded window (Windows 11 only)", s.capture_border),
     ];
     if screens.len() > 1 {
         recording.push(sub("Record which screen", choices(screens_list)));
@@ -1587,8 +1587,13 @@ fn command(id: i32) {
             video::tick_badge();
         }
         BORDER => {
-            store(|s| s.capture_border = !s.capture_border);
-            video::apply();
+            if !settings::windows_11() {
+                // The OS draws it; there is no Windows 10 way to hide it.
+                message("Windows 10 always draws this border around a captured window. Only Windows 11 can hide it.", MB_ICONINFORMATION);
+            } else {
+                store(|s| s.capture_border = !s.capture_border);
+                video::apply();
+            }
         }
         EXACT => {
             store(|s| s.exact = !s.exact);
