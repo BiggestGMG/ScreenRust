@@ -1,43 +1,33 @@
-"""Draws the app icon (a Claude-style starburst) into assets/screenrust.ico. No dependencies."""
-import math, struct, zlib
+"""Draws the app icon (a viewfinder around a record dot) into assets/screenrust.ico. No dependencies."""
+import struct, zlib
 
-ORANGE, CREAM = (217, 119, 87), (247, 240, 231)
-# (angle in degrees, length) of each ray, deliberately uneven like a hand-drawn burst
-RAYS = [(0, .40), (33, .34), (62, .39), (91, .36), (122, .41), (151, .33), (181, .40),
-        (212, .36), (243, .41), (271, .34), (301, .39), (331, .35)]
+TILE, FRAME, DOT = (28, 28, 30), (243, 243, 243), (240, 86, 91)
 
-def inside_tile(x, y, r=0.22):
+def inside_tile(x, y, r=0.2):
     dx, dy = max(r - x, 0, x - (1 - r)), max(r - y, 0, y - (1 - r))
     return dx * dx + dy * dy <= r * r
 
-def inside_burst(x, y):
-    px, py = x - .5, y - .5
-    for angle, length in RAYS:
-        cx, cy = math.cos(math.radians(angle)), math.sin(math.radians(angle))
-        along = px * cx + py * cy
-        if 0 <= along <= length:
-            half = .020 + .030 * (along / length)          # wider toward the tip
-            if abs(-px * cy + py * cx) <= half:
-                return True
-        if (px - cx * length) ** 2 + (py - cy * length) ** 2 <= .050 ** 2:
-            return True
-    return px * px + py * py <= .09 ** 2
+def color_at(x, y):
+    px, py = abs(x - .5), abs(y - .5)                      # all four corners are the same
+    if px * px + py * py <= .15 ** 2:
+        return DOT
+    if .10 <= min(px, py) and max(px, py) <= .32 and max(px, py) >= .23 and min(px, py) >= .13:
+        return FRAME
+    return TILE
 
 def png(size, n=4):
     rows = bytearray()
     for j in range(size):
         rows.append(0)
         for i in range(size):
-            tile = burst = 0
+            seen = []
             for a in range(n):
                 for b in range(n):
                     x, y = (i + (a + .5) / n) / size, (j + (b + .5) / n) / size
                     if inside_tile(x, y):
-                        tile += 1
-                        burst += inside_burst(x, y)
-            mix = burst / tile if tile else 0
-            rows += bytes(round(c + (o - c) * mix) for c, o in zip(CREAM, ORANGE))
-            rows.append(round(255 * tile / (n * n)))
+                        seen.append(color_at(x, y))
+            rows += bytes(round(sum(c[k] for c in seen) / max(len(seen), 1)) for k in range(3))
+            rows.append(round(255 * len(seen) / (n * n)))
     chunk = lambda kind, data: struct.pack('>I', len(data)) + kind + data + struct.pack('>I', zlib.crc32(kind + data))
     return (b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', struct.pack('>IIBBBBB', size, size, 8, 6, 0, 0, 0))
             + chunk(b'IDAT', zlib.compress(bytes(rows), 9)) + chunk(b'IEND', b''))

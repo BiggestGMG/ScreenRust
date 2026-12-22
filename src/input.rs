@@ -7,7 +7,7 @@ use windows_sys::Win32::{
     Foundation::*,
     Graphics::Gdi::*,
     System::LibraryLoader::GetModuleHandleW,
-    UI::Controls::EM_SETSEL,
+    UI::Controls::{DRAWITEMSTRUCT, EM_SETSEL},
     UI::Input::KeyboardAndMouse::*,
     UI::WindowsAndMessaging::*,
 };
@@ -42,7 +42,7 @@ unsafe extern "system" fn ask_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 let create = &*(lp as *const CREATESTRUCTW);
                 let ask = &mut *(create.lpCreateParams as *mut Ask);
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, ask as *mut Ask as isize);
-                let font = crate::ui::font(app(|a| a.scale), false); // shared: `ui` keeps and frees it
+                let font = crate::ui::font(app(|a| a.scale), crate::ui::Face::Body); // shared: `ui` keeps and frees it
                 ask.brush = CreateSolidBrush(crate::ui::bgr(crate::ui::BAR));
                 let child = |class: &str, text: &str, id: usize, style: i32, r: RECT| {
                     let h = CreateWindowExW(
@@ -59,13 +59,24 @@ unsafe extern "system" fn ask_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 let text: Vec<u16> = ask.text.iter().copied().chain([0]).collect();
                 SetWindowTextW(edit, text.as_ptr());
                 SendMessageW(edit, EM_SETSEL, 0, -1);
-                child("BUTTON", "OK", OK, BS_DEFPUSHBUTTON, RECT { left: px(292), top: px(78), right: px(372), bottom: px(110) });
-                child("BUTTON", "Cancel", CANCEL, BS_PUSHBUTTON, RECT { left: px(380), top: px(78), right: px(464), bottom: px(110) });
+                let ok = child("BUTTON", "OK", OK, BS_OWNERDRAW, RECT { left: px(292), top: px(78), right: px(372), bottom: px(110) });
+                let cancel = child("BUTTON", "Cancel", CANCEL, BS_OWNERDRAW, RECT { left: px(380), top: px(78), right: px(464), bottom: px(110) });
+                crate::ui::track_hover(ok);
+                crate::ui::track_hover(cancel);
                 SetFocus(edit);
                 0
             }
+            WM_DRAWITEM => {
+                let item = &*(lp as *const DRAWITEMSTRUCT);
+                crate::ui::draw_dialog_button(item, item.CtlID as usize == OK, app(|a| a.scale));
+                1
+            }
             WM_COMMAND => {
                 match wp & 0xFFFF {
+                    // Enter arrives as OK, whichever button the keyboard is on.
+                    OK if GetFocus() == GetDlgItem(hwnd, CANCEL as i32) => {
+                        DestroyWindow(hwnd);
+                    }
                     OK => {
                         let edit = GetDlgItem(hwnd, EDIT as i32);
                         let len = GetWindowTextLengthW(edit).max(0) as usize;
@@ -123,7 +134,10 @@ pub fn ask_text(title: &str, prompt: &str, current: &str) -> Option<String> {
         let owner = app(|a| a.main);
         let mut at: RECT = zeroed();
         GetWindowRect(owner, &mut at);
-        let r = centered(at, px(480), px(130));
+        // The sizes are for the inside; the title bar and frame come on top.
+        let mut all = RECT { left: 0, top: 0, right: px(480), bottom: px(126) };
+        AdjustWindowRectEx(&mut all, WS_POPUP | WS_CAPTION | WS_SYSMENU, 0, WS_EX_DLGMODALFRAME);
+        let r = centered(at, all.right - all.left, all.bottom - all.top);
         let mut ask = Box::new(Ask { text: current.encode_utf16().collect(), ok: false, brush: null_mut() });
         let hwnd = CreateWindowExW(
             WS_EX_DLGMODALFRAME, class.as_ptr(), wide(title).as_ptr(), WS_POPUP | WS_CAPTION | WS_SYSMENU,
@@ -135,6 +149,8 @@ pub fn ask_text(title: &str, prompt: &str, current: &str) -> Option<String> {
         }
         let prompt = wide(prompt);
         SetWindowTextW(GetDlgItem(hwnd, PROMPT as i32), prompt.as_ptr());
+        let dark: BOOL = 1; // the same dark title bar as the main window
+        windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute(hwnd, 20, (&raw const dark).cast(), 4);
         ShowWindow(hwnd, SW_SHOW);
         EnableWindow(owner, 0);
         let mut msg: MSG = zeroed();

@@ -9,9 +9,7 @@ use windows_sys::Win32::{
 
 /// The part of the window the image or clip list lives in.
 pub fn area(client: RECT, a: &App) -> RECT {
-    // The Video page has a rail on each side; the Gallery and the editor have at most one.
-    let (left, right) = if a.library() { (a.layout.rail, a.layout.rail_right) } else { (a.layout.rail, 0) };
-    RECT { left, top: a.layout.top, right: client.right - right, bottom: client.bottom - a.layout.bottom }
+    RECT { left: a.layout.rail, top: a.layout.top, right: client.right, bottom: client.bottom - a.layout.bottom }
 }
 
 #[derive(Clone, Copy)]
@@ -278,20 +276,6 @@ fn wheel(hwnd: HWND, wp: WPARAM, screen: POINT) {
     crate::repaint();
 }
 
-/// A faint drafting-table grid behind the snip.
-fn dot_grid(mem: HDC, area: RECT, step: i32) {
-    let tile = Bitmap::new(step, step);
-    tile.draw(|dc| {
-        ui::fill(dc, &RECT { left: 0, top: 0, right: step, bottom: step }, ui::CANVAS);
-        ui::fill(dc, &RECT { left: 0, top: 0, right: 2, bottom: 2 }, ui::DOT);
-    });
-    unsafe {
-        let brush = CreatePatternBrush(tile.h);
-        FillRect(mem, &area, brush);
-        DeleteObject(brush);
-    }
-}
-
 fn draw_guide(mem: HDC, guide: Guide, r: RECT, crop: RECT, k: f64) {
     let sx = |x: f64| (r.left as f64 + (x - crop.left as f64) * k) as f32;
     let sy = |y: f64| (r.top as f64 + (y - crop.top as f64) * k) as f32;
@@ -361,7 +345,6 @@ fn compose_into(a: &mut App, client: RECT, clip: RECT, back: &Bitmap) {
     back.draw(|mem| unsafe {
         IntersectClipRect(mem, clip.left, clip.top, clip.right, clip.bottom);
         ui::fill(mem, &client, ui::CANVAS);
-        dot_grid(mem, area, unit);
         if video {
             crate::video::draw(a, mem, area);
         }
@@ -404,7 +387,6 @@ fn compose_into(a: &mut App, client: RECT, clip: RECT, back: &Bitmap) {
         ui::fill(mem, &RECT { bottom: area.top, ..client }, ui::BAR);
         ui::fill(mem, &RECT { top: area.bottom, ..client }, ui::BAR);
         ui::fill(mem, &RECT { right: area.left, top: area.top, bottom: area.bottom, left: 0 }, ui::BAR);
-        ui::fill(mem, &RECT { left: area.right, top: area.top, bottom: area.bottom, right: client.right }, ui::BAR);
 
         let mid = (area.top + area.bottom) / 2;
         let line = |y| RECT { top: y, bottom: y + unit, ..area };
@@ -421,14 +403,15 @@ fn compose_into(a: &mut App, client: RECT, clip: RECT, back: &Bitmap) {
             ui::text(mem, text, strip, ui::TEXT, DT_CENTER);
         }
         if a.view.is_none() && !video {
-            let start = format!("Press New snip or {}, or open an image.", hotkey::name(a.settings.key));
-            ui::text(mem, &start, line(mid - unit), ui::TEXT, DT_CENTER);
-            let hint = if a.settings.save {
-                "Snips are saved to Pictures\\ScreenRust. Esc cancels a snip."
-            } else {
-                "Auto-save is off. Esc cancels a snip."
+            let start = format!("Press {} to take a screenshot", hotkey::name(a.settings.key));
+            ui::title(mem, &start, line(mid - unit - 4), ui::TEXT, DT_CENTER);
+            let hint = match (a.settings.copy, a.settings.save) {
+                (true, true) => "It is copied and saved for you. You can also drop an image here.",
+                (true, false) => "It is copied, but not saved. You can also drop an image here.",
+                (false, true) => "It is saved for you. You can also drop an image here.",
+                (false, false) => "Copy or save it when you are done. You can also drop an image here.",
             };
-            ui::small(mem, hint, line(mid + 2), ui::MUTED, DT_CENTER);
+            ui::text(mem, hint, line(mid + 4), ui::MUTED, DT_CENTER);
         }
     });
 }

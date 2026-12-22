@@ -9,6 +9,7 @@ use windows_sys::Win32::{
     Graphics::Dwm::*,
     Graphics::Gdi::*,
     System::LibraryLoader::GetModuleHandleW,
+    UI::Controls::DRAWITEMSTRUCT,
     UI::Input::KeyboardAndMouse::*,
     UI::WindowsAndMessaging::*,
 };
@@ -24,6 +25,7 @@ struct Ask {
     heading: &'static str,
     body: Vec<u16>,
     yes_no: bool,
+    scrolls: bool,
     answer: i32,
     brush: HBRUSH,
 }
@@ -48,7 +50,7 @@ unsafe extern "system" fn ask_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 let ask = &mut *(create.lpCreateParams as *mut Ask);
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, ask as *mut Ask as isize);
                 // Shared fonts: `ui` keeps and frees them.
-                let (font, small) = (ui::font(app(|a| a.scale), false), ui::font(app(|a| a.scale), true));
+                let (font, title) = (ui::font(app(|a| a.scale), ui::Face::Body), ui::font(app(|a| a.scale), ui::Face::Title));
                 ask.brush = CreateSolidBrush(ui::bgr(ui::BAR));
                 let mut client: RECT = zeroed();
                 GetClientRect(hwnd, &mut client);
@@ -64,29 +66,36 @@ unsafe extern "system" fn ask_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 let mut heading: Vec<u16> = ask.heading.encode_utf16().collect();
                 heading.push(0);
                 let head = child("STATIC", &heading, HEADING, 0, RECT { left: px(18), top: px(16), right: w - px(18), bottom: px(40) });
-                SendMessageW(head, WM_SETFONT, small as usize, 0);
+                SendMessageW(head, WM_SETFONT, title as usize, 0);
                 child(
                     "EDIT", &ask.body, TEXT,
-                    WS_BORDER | WS_VSCROLL | (ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL) as u32,
-                    RECT { left: px(18), top: px(46), right: w - px(18), bottom: h - px(52) },
+                    if ask.scrolls { WS_VSCROLL } else { 0 } | (ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL) as u32,
+                    RECT { left: px(18), top: px(46), right: w - px(18), bottom: h - px(56) },
                 );
-                let button = |text: &str, id: usize, style: i32, right: i32| {
+                let button = |text: &str, id: usize, right: i32| {
                     let mut text: Vec<u16> = text.encode_utf16().collect();
                     text.push(0);
-                    child(
-                        "BUTTON", &text, id, style as u32,
-                        RECT { left: right - px(96), top: h - px(40), right, bottom: h - px(10) },
-                    )
+                    let made = child(
+                        "BUTTON", &text, id, BS_OWNERDRAW as u32,
+                        RECT { left: right - px(96), top: h - px(44), right, bottom: h - px(14) },
+                    );
+                    ui::track_hover(made);
+                    made
                 };
                 if ask.yes_no {
-                    button("No", NO, BS_PUSHBUTTON, w - px(18));
-                    let yes = button("Yes", YES, BS_DEFPUSHBUTTON, w - px(18) - px(104));
+                    let yes = button("Yes", YES, w - px(18) - px(104)); // first, so Tab goes on to No
+                    button("No", NO, w - px(18));
                     SetFocus(yes);
                 } else {
-                    let ok = button("OK", OK, BS_DEFPUSHBUTTON, w - px(18));
+                    let ok = button("OK", OK, w - px(18));
                     SetFocus(ok);
                 }
                 0
+            }
+            WM_DRAWITEM => {
+                let item = &*(lp as *const DRAWITEMSTRUCT);
+                ui::draw_dialog_button(item, item.CtlID as usize != NO, app(|a| a.scale));
+                1
             }
             WM_COMMAND => {
                 let id = wp & 0xFFFF;
@@ -94,6 +103,8 @@ unsafe extern "system" fn ask_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 state().answer = match id {
                     YES => IDYES,
                     NO => IDNO,
+                    // Enter: the button the keyboard is on.
+                    1 if yes_no => if GetFocus() == GetDlgItem(hwnd, NO as i32) { IDNO } else { IDYES },
                     // Esc: No for a question, otherwise the same as OK.
                     2 if yes_no => IDNO,
                     _ => IDOK,
@@ -110,8 +121,7 @@ unsafe extern "system" fn ask_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             }
             WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT | WM_CTLCOLORBTN => {
                 let ask = &*(GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Ask);
-                let color = if lp as HWND == GetDlgItem(hwnd, HEADING as i32) { ui::ACCENT } else { ui::TEXT };
-                SetTextColor(wp as HDC, ui::bgr(color));
+                SetTextColor(wp as HDC, ui::bgr(ui::TEXT));
                 SetBkColor(wp as HDC, ui::bgr(ui::BAR));
                 ask.brush as LRESULT
             }
@@ -123,6 +133,16 @@ unsafe extern "system" fn ask_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             }
             _ => DefWindowProcW(hwnd, msg, wp, lp),
         }
+    }
+}
+
+/// The icons are numbers in one field, not separate bits.
+fn heading(flags: u32) -> &'static str {
+    match flags & 0xF0 {
+        MB_ICONERROR => "Error",
+        MB_ICONWARNING => "Warning",
+        MB_ICONQUESTION => "Question",
+        _ => "ScreenRust",
     }
 }
 
@@ -146,23 +166,16 @@ pub fn message(text: &str, flags: u32) -> i32 {
         // About 70 characters a line, and a scroll bar for the rest.
         let lines: i32 = text.lines().map(|l| (l.chars().count() as i32 / 70) + 1).sum::<i32>().max(1);
         let body = (lines * 20).clamp(40, 280);
-        let (w, h) = (px(560), px(110 + body));
+        let (w, h) = (px(560), px(116 + body));
         let r = centered(at, w.min(at.right - at.left - px(40)), h.min(at.bottom - at.top - px(40)));
-        let heading = if flags & MB_ICONERROR != 0 {
-            "Error"
-        } else if flags & MB_ICONWARNING != 0 {
-            "Warning"
-        } else if flags & MB_ICONQUESTION != 0 {
-            "Question"
-        } else {
-            "ScreenRust"
-        };
+        let heading = heading(flags);
         let mut body_text: Vec<u16> = text.encode_utf16().collect();
         body_text.push(0);
         let mut ask = Box::new(Ask {
             heading,
             body: body_text,
             yes_no: flags & 0xF == MB_YESNO,
+            scrolls: lines * 20 > 280,
             answer: 0,
             brush: null_mut(),
         });
@@ -207,6 +220,12 @@ pub fn message(text: &str, flags: u32) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn each_kind_has_its_own_heading() {
+        let all = [MB_ICONERROR, MB_YESNO | MB_ICONWARNING, MB_YESNO | MB_ICONQUESTION, MB_ICONINFORMATION, 0].map(heading);
+        assert_eq!(all, ["Error", "Warning", "Question", "ScreenRust", "ScreenRust"]);
+    }
 
     #[test]
     fn the_window_is_centered_on_its_owner() {

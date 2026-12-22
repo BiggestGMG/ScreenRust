@@ -110,11 +110,11 @@ pub fn compose(s: &Snip, mode: usize, dpi: i32, clip: RECT) {
                 left: s.bar[0].left - pad, top: s.bar[0].top - pad,
                 right: s.bar[CLOSE].right + pad, bottom: s.bar[0].bottom + pad,
             };
-            ui::rounded(mem, all, (all.bottom - all.top) as f32 / 2.0, ui::BAR, Some(ui::LINE));
+            ui::rounded(mem, all, (8 * dpi / 96) as f32, ui::BAR, Some(ui::LINE));
             for (i, r) in s.bar.iter().enumerate() {
-                let color = if i == mode { ui::ACCENT } else if inside(r, s.cursor) { ui::HOVER } else { ui::BUTTON };
-                ui::rounded(mem, *r, (r.bottom - r.top) as f32 / 2.0, color, None);
-                let ink = if i == mode { ui::CANVAS } else { ui::TEXT };
+                let color = if i == mode { ui::ACCENT } else if inside(r, s.cursor) { ui::HOVER } else { ui::BAR };
+                ui::rounded(mem, *r, (4 * dpi / 96) as f32, color, None);
+                let ink = if i == mode { ui::ON_ACCENT } else { ui::TEXT };
                 ui::text(mem, BAR_LABELS[i], *r, ink, DT_CENTER);
             }
         }

@@ -865,8 +865,8 @@ fn kind(a: &App, id: i32) -> ui::Kind {
     let rail = |icon| ui::Kind::Rail(icon, on);
     match id {
         NEW | TRIM_SAVE => ui::Kind::Primary,
-        REC if a.video.recording.is_some() => ui::Kind::Primary,
-        TAB_SHOTS => ui::Kind::Tab(!a.settings.video),
+        REC => ui::Kind::Record(a.video.recording.is_some()),
+        TAB_SHOTS => ui::Kind::Tab(!a.settings.video && !a.video.gallery),
         GALLERY => ui::Kind::Tab(a.video.gallery && !a.settings.video),
         TAB_VIDEO => ui::Kind::Tab(a.settings.video),
         REPLAY => ui::Kind::Check(a.settings.replay),
@@ -876,31 +876,34 @@ fn kind(a: &App, id: i32) -> ui::Kind {
         TARGET | FILTER | LENGTH | RESOLUTION | RATE => ui::Kind::Chooser,
         AUTOCOPY => ui::Kind::Check(a.settings.copy),
         AUTOSAVE => ui::Kind::Check(a.settings.save),
-        MODE | DELAY => ui::Kind::Chooser,
-        PEN => rail(ui::Icon::Pen),
-        PENCIL => rail(ui::Icon::Pencil),
-        HIGHLIGHT => rail(ui::Icon::Marker),
-        ERASER => rail(ui::Icon::Eraser),
+        MODE | DELAY | SORT => ui::Kind::Chooser,
+        PLAY => ui::Kind::Action(if a.video.gallery { ui::glyph::EDIT } else { ui::glyph::PLAY }),
+        STAR => ui::Kind::Action(ui::glyph::STAR),
+        RENAME => ui::Kind::Action(ui::glyph::RENAME),
+        COPY_FILE => ui::Kind::Action(ui::glyph::COPY),
+        UPLOAD => ui::Kind::Action(ui::glyph::UPLOAD),
+        MUTE_CLIP => ui::Kind::Action(ui::glyph::MUTE),
+        COMPRESS => ui::Kind::Action(ui::glyph::COMPRESS),
+        MERGE => ui::Kind::Action(ui::glyph::MERGE),
+        DELETE => ui::Kind::Action(ui::glyph::DELETE),
+        VIDEO_FOLDER => ui::Kind::Action(ui::glyph::FOLDER),
+        PEN => rail(ui::Icon::Glyph(ui::glyph::PEN)),
+        PENCIL => rail(ui::Icon::Glyph(ui::glyph::PENCIL)),
+        HIGHLIGHT => rail(ui::Icon::Glyph(ui::glyph::MARKER)),
+        ERASER => rail(ui::Icon::Glyph(ui::glyph::ERASER)),
         SHAPES => rail(ui::Icon::Shapes),
-        CROP => rail(ui::Icon::Crop),
+        CROP => rail(ui::Icon::Glyph(ui::glyph::CROP)),
         COLOR => ui::Kind::Rail(ui::Icon::Color(COLORS[a.colors[slot]].1), false),
         SIZE => ui::Kind::Rail(ui::Icon::Size(SIZES[a.sizes[slot]]), false),
-        GUIDES => ui::Kind::Rail(ui::Icon::Ruler, a.guide.is_some()),
+        GUIDES => ui::Kind::Rail(ui::Icon::Glyph(ui::glyph::RULER), a.guide.is_some()),
         _ => ui::Kind::Plain,
     }
 }
 
-/// Every button is owner-drawn: the classic controls ignore dark colors.
 fn draw_button(d: &DRAWITEMSTRUCT) {
     let id = d.CtlID as i32;
     let (kind, dpi) = app(|a| (kind(a, id), a.scale));
-    let r = d.rcItem;
-    let (w, h) = ((r.right - r.left).max(1), (r.bottom - r.top).max(1));
-    let back = Bitmap::new(w, h);
-    back.draw(|dc| {
-        ui::button(dc, RECT { left: 0, top: 0, right: w, bottom: h }, kind, &label(id), ui::state_of(d), dpi);
-        unsafe { BitBlt(d.hDC, r.left, r.top, w, h, dc, 0, 0, SRCCOPY) };
-    });
+    ui::draw_item(d, kind, &label(id), dpi);
 }
 
 enum Entry {
@@ -1836,8 +1839,23 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             WM_ERASEBKGND => return 1,
             WM_GETMINMAXINFO => {
                 let info = &mut *(lp as *mut MINMAXINFO);
-                info.ptMinTrackSize = POINT { x: MIN_WIDTH * app(|a| a.dpi) / 96, y: MIN_HEIGHT * app(|a| a.dpi) / 96 };
+                // Larger text needs a larger window, but never one that a small screen cannot hold.
+                let mut screen: MONITORINFO = zeroed();
+                screen.cbSize = size_of::<MONITORINFO>() as u32;
+                GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut screen);
+                let room = screen.rcWork;
+                let (dpi, scale) = app(|a| (a.dpi, a.scale.max(a.dpi)));
+                let least = |size: i32, room: i32| (size * scale / 96).min(room * 9 / 10).max(size * dpi / 96);
+                info.ptMinTrackSize = POINT {
+                    x: least(MIN_WIDTH, room.right - room.left),
+                    y: least(MIN_HEIGHT, room.bottom - room.top),
+                };
             }
+            WM_SHOWWINDOW if wp == 0 => {
+                video::pause();
+                return DefWindowProcW(hwnd, msg, wp, lp);
+            }
+            WM_SIZE if wp == SIZE_MINIMIZED as usize => video::pause(),
             WM_SIZE => {
                 layout();
                 video::place_player();
@@ -1864,7 +1882,7 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
 }
 
 fn build_controls(main: HWND, instance: HINSTANCE) {
-    let font = ui::font(app(|a| a.scale), false);
+    let font = ui::font(app(|a| a.scale), ui::Face::Body);
     for id in all_buttons() {
         unsafe {
             let c = CreateWindowExW(
@@ -2112,7 +2130,7 @@ mod preview {
                         TAB_SHOTS => "Screenshot", TAB_VIDEO => "Video", REC => "Record", REPLAY => "Replay",
                         LENGTH => "Clip 30 s", RESOLUTION => "720p", RATE => "30 fps", SOUND => "Sound", MIC => "Mic", PLAY => "Watch", GALLERY => "Gallery", TARGET => "Whole screen", FILTER => "All games", RENAME => "Rename", MERGE => "Merge",
                         COPY_FILE => "Copy file", STAR => "Star", COMPRESS => "Compress", UPLOAD => "Upload",
-                        MUTE_CLIP => "Mute",
+                        MUTE_CLIP => "Mute", TRIM_CANCEL => "Back", PLAY_PAUSE => "Play", TRIM_CUT => "Cut out", TRIM_UNDO => "Undo cut", TRIM_SOUND => "Sound", TRIM_SAVE => "Save trimmed",
                         DELETE => "Delete", VIDEO_FOLDER => "Open folder",
                         NEW => "New snip", MODE => "Rectangle", DELAY => "No delay", OPEN => "Open",
                         SAVE => "Save as", COPY => "Copy", SHARE => "Share", MORE => "More",

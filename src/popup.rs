@@ -89,7 +89,7 @@ pub fn hide_badge() {
 }
 
 /// A small label in the top right corner of `over`'s picture, left out of captures.
-/// `dim` makes it quiet: see-through, muted words, no accent stripe.
+/// `dim` makes it quiet: see-through, with muted words.
 pub fn badge(over: HWND, text: &str, dpi: i32, dim: bool) {
     let px = |v: i32| v * dpi / 96;
     let (width, height) = (px(112), px(20));
@@ -138,12 +138,8 @@ unsafe extern "system" fn badge_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
                 GetClientRect(hwnd, &mut r);
                 let dim = BADGE_DIM.get();
                 ui::fill(dc, &r, ui::BAR);
-                if !dim {
-                    ui::fill(dc, &RECT { right: 3, ..r }, ui::ACCENT);
-                }
-                let inner = RECT { left: if dim { 0 } else { 3 }, ..r };
                 let ink = if dim { ui::MUTED } else { ui::TEXT };
-                BADGE_TEXT.with_borrow(|t| ui::small(dc, t, inner, ink, DT_CENTER | DT_VCENTER | DT_SINGLELINE));
+                BADGE_TEXT.with_borrow(|t| ui::small(dc, t, r, ink, DT_CENTER | DT_VCENTER | DT_SINGLELINE));
                 EndPaint(hwnd, &ps);
                 0
             }
@@ -161,7 +157,6 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 let mut r: RECT = zeroed();
                 GetClientRect(hwnd, &mut r);
                 ui::fill(dc, &r, ui::BAR);
-                ui::fill(dc, &RECT { right: r.bottom / 8, ..r }, ui::ACCENT);
                 let inner = RECT { left: r.bottom / 3, ..r };
                 TEXT.with_borrow(|t| ui::text(dc, t, inner, ui::TEXT, DT_LEFT | DT_END_ELLIPSIS));
                 EndPaint(hwnd, &ps);

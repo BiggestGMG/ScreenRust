@@ -41,8 +41,9 @@ pub fn check_codec() {
     }
 }
 const DISCORD_BYTES: u64 = 19_500_000; // the free limit is 20 MB
-const CARD: (i32, i32) = (168, 140); // logical card size
-const THUMB: (i32, i32) = (160, 90);
+const CARD: (i32, i32) = (192, 150); // logical card size
+const THUMB: (i32, i32) = (192, 108);
+const THUMB_DIR: &str = "thumbs-192"; // named for the size, so older, smaller ones are not used
 const MAX_GIF_FRAMES: usize = 600; // keeps a long range from making a huge file
 const RECORD_TIMER: usize = 2;
 pub const PLAY_TIMER: usize = 4;
@@ -717,9 +718,11 @@ fn thumb_hash(path: &Path) -> Option<String> {
     Some(format!("{:x}", hasher.finish()))
 }
 
-/// Kept thumbnails by their hash, with the value shown under each.
+/// Kept thumbnails by their hash, with the value shown under each. Only the newest are kept.
 fn thumb_cache() -> HashMap<String, (PathBuf, f64)> {
-    std::fs::read_dir(library::data_dir().join("thumbs"))
+    const KEEP: usize = 1000;
+    let _ = std::fs::remove_dir_all(library::data_dir().join("thumbs")); // from before 15.9
+    let mut all: Vec<_> = std::fs::read_dir(library::data_dir().join(THUMB_DIR))
         .into_iter()
         .flatten()
         .flatten()
@@ -727,9 +730,14 @@ fn thumb_cache() -> HashMap<String, (PathBuf, f64)> {
             let name = e.file_name().to_string_lossy().into_owned();
             let (hash, rest) = name.split_once('-')?;
             let about = rest.strip_suffix(".png")?.parse().ok()?;
-            Some((hash.to_string(), (e.path(), about)))
+            Some((e.metadata().ok()?.modified().ok()?, hash.to_string(), (e.path(), about)))
         })
-        .collect()
+        .collect();
+    all.sort_by_key(|t| std::cmp::Reverse(t.0));
+    for old in all.split_off(all.len().min(KEEP)) {
+        let _ = std::fs::remove_file(&old.2.0);
+    }
+    all.into_iter().map(|(_, hash, kept)| (hash, kept)).collect()
 }
 
 /// A thumbnail-sized copy with the picture's own shape, on black.
@@ -1171,6 +1179,20 @@ pub fn play_pause() {
     crate::redraw_all();
 }
 
+/// Nobody is watching: the window was closed to the tray, minimized or hidden for a snip.
+pub fn pause() {
+    let mut paused = false;
+    with_player(|p| {
+        paused = p.playing;
+        if paused {
+            p.pause();
+        }
+    });
+    if paused {
+        crate::redraw_button(crate::PLAY_PAUSE);
+    }
+}
+
 /// The steps the volume and speed buttons go through.
 const VOLUME_STEPS: [u32; 5] = [0, 25, 50, 75, 100];
 const SPEED_STEPS: [f32; 5] = [0.25, 0.5, 1.0, 1.5, 2.0];
@@ -1608,9 +1630,17 @@ fn curl_upload(address: &str, field: &str, path: &Path) -> Result<String, String
     const NO_WINDOW: u32 = 0x0800_0000;
     let system = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
     let mut curl = std::process::Command::new(format!(r"{system}\System32\curl.exe"));
-    curl.creation_flags(NO_WINDOW).args(["--silent", "--show-error", "--fail", "--max-time", "900"]);
-    curl.arg("-F").arg(format!("{field}=@\"{}\"", path.display())).arg(address);
-    let out = curl.output().map_err(|e| e.to_string())?;
+    curl.creation_flags(NO_WINDOW).args(["--silent", "--show-error", "--fail", "--max-time", "900", "--config", "-"]);
+    curl.arg("-F").arg(format!("{field}=@\"{}\"", path.display()));
+    // A webhook address is a password, and any program can read another's command line.
+    let safe: String = address.chars().filter(|c| !c.is_control() && !matches!(c, '"' | '\\')).collect();
+    use std::process::Stdio;
+    let mut curl = curl.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| e.to_string())?;
+    if let Some(mut input) = curl.stdin.take() {
+        use std::io::Write;
+        input.write_all(format!("url = \"{safe}\"\n").as_bytes()).map_err(|e| e.to_string())?;
+    }
+    let out = curl.wait_with_output().map_err(|e| e.to_string())?;
     let body = String::from_utf8_lossy(&out.stdout).trim().to_string();
     if out.status.success() {
         Ok(body)
@@ -1700,7 +1730,7 @@ pub fn handle(message: Message) {
         Message::Thumbnail(path, image, seconds) => {
             // Keep it, so the next run skips the decode.
             if let (Some(image), Some(key)) = (&image, thumb_hash(&path)) {
-                let file = library::data_dir().join("thumbs").join(format!("{key}-{seconds}.png"));
+                let file = library::data_dir().join(THUMB_DIR).join(format!("{key}-{seconds}.png"));
                 if let Some(dir) = file.parent() {
                     let _ = std::fs::create_dir_all(dir);
                 }
@@ -1777,8 +1807,7 @@ pub fn card_rect(area: RECT, i: usize, scroll: i32, dpi: i32) -> RECT {
     let px = |v: i32| v * dpi / 96;
     let gap = px(16);
     let columns = columns(area, dpi);
-    let used = columns as i32 * (px(CARD.0) + gap) - gap;
-    let left = area.left + (area.right - area.left - used) / 2 + (i % columns) as i32 * (px(CARD.0) + gap);
+    let left = area.left + gap + (i % columns) as i32 * (px(CARD.0) + gap);
     let top = area.top + gap + (i / columns) as i32 * (px(CARD.1) + gap) - scroll;
     RECT { left, top, right: left + px(CARD.0), bottom: top + px(CARD.1) }
 }
@@ -1819,12 +1848,12 @@ fn draw_trim(a: &App, t: &Trim, dc: HDC, area: RECT) {
     for (from, to) in [(0.0, t.from), (t.to, t.length)] {
         let r = RECT { left: x(from), right: x(to), ..strip };
         if r.right - r.left > 2 {
-            ui::rounded(dc, r, 1.0, 0xC0171311, None); // see-through dark
+            ui::rounded(dc, r, 1.0, 0xC0101010, None); // see-through dark
         }
     }
     for &(from, to) in &t.cuts {
         let r = RECT { left: x(from), right: x(to), ..strip };
-        ui::rounded(dc, r, 1.0, 0xE0171311, Some(ui::MUTED)); // cut out: dark, outlined
+        ui::rounded(dc, r, 1.0, 0xE0101010, Some(ui::MUTED)); // cut out: dark, outlined
     }
     ui::fill(dc, &RECT { left: x(t.from), right: x(t.to), top: strip.top - 3, bottom: strip.top }, ui::ACCENT);
     ui::fill(dc, &RECT { left: x(t.from), right: x(t.to), top: strip.bottom, bottom: strip.bottom + 3 }, ui::ACCENT);
@@ -1848,6 +1877,31 @@ fn draw_trim(a: &App, t: &Trim, dc: HDC, area: RECT) {
     ui::small(dc, &text, line, ui::MUTED, DT_CENTER);
 }
 
+/// "Roblox - Clip_2026-12-16_21-50-19-677" as what it shows and when: ("Roblox", "16 Dec 21:50").
+fn caption(stem: &str) -> (String, String) {
+    const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    let (game, rest) = library::split_name(stem);
+    let parts: Vec<&str> = rest.split('_').collect();
+    if let [kind, date, time, tags @ ..] = parts.as_slice()
+        && let [_, month, day] = date.split('-').collect::<Vec<_>>()[..]
+        && let [hour, minute, ..] = time.split('-').collect::<Vec<_>>()[..]
+        && let Some(month) = month.parse::<usize>().ok().and_then(|m| MONTHS.get(m.wrapping_sub(1)))
+    {
+        let tag = tags.first().map_or(String::new(), |t| format!("  {t}"));
+        return (format!("{}{tag}", game.unwrap_or(kind)), format!("{} {month} {hour}:{minute}", day.trim_start_matches('0')));
+    }
+    (stem.to_string(), String::new())
+}
+
+/// A clip length in words.
+fn span(seconds: u32) -> String {
+    match seconds {
+        60 => "minute".into(),
+        s if s % 60 == 0 => format!("{} minutes", s / 60),
+        s => format!("{s} seconds"),
+    }
+}
+
 pub fn draw(a: &mut App, dc: HDC, area: RECT) {
     let dpi = a.scale;
     let px = |v: i32| v * dpi / 96;
@@ -1856,16 +1910,19 @@ pub fn draw(a: &mut App, dc: HDC, area: RECT) {
         draw_trim(a, t, dc, area);
     } else if a.video.clips.is_empty() && a.video.gallery {
         let mid = (area.top + area.bottom) / 2;
-        ui::text(dc, "No screenshots yet. They appear here when Auto-save is on.", line(mid - px(12)), ui::TEXT, DT_CENTER);
+        ui::title(dc, "No screenshots yet", line(mid - px(28)), ui::TEXT, DT_CENTER);
+        ui::text(dc, "They appear here when Auto-save is on.", line(mid + px(4)), ui::MUTED, DT_CENTER);
     } else if a.video.clips.is_empty() {
         let mid = (area.top + area.bottom) / 2;
-        let first = format!(
-            "Turn on Replay, then press {} to keep the last {} seconds.",
-            hotkey::name(a.settings.clip_key), CLIP_LENGTHS[a.settings.length]
-        );
-        ui::text(dc, &first, line(mid - px(24)), ui::TEXT, DT_CENTER);
-        let second = format!("Or press {} to record.", hotkey::name(a.settings.record_key));
-        ui::text(dc, &second, line(mid + px(2)), ui::MUTED, DT_CENTER);
+        let key = hotkey::name(a.settings.clip_key);
+        let (first, second) = if a.settings.replay {
+            (format!("Press {key} to save the last {}", span(CLIP_LENGTHS[a.settings.length])), "Replay is on. Your clips appear here.".to_string())
+        } else {
+            ("Turn on Replay to clip your games".to_string(), format!("Then {key} saves the last {}.", span(CLIP_LENGTHS[a.settings.length])))
+        };
+        ui::title(dc, &first, line(mid - px(28)), ui::TEXT, DT_CENTER);
+        let second = format!("{second} {} starts a normal recording.", hotkey::name(a.settings.record_key));
+        ui::text(dc, &second, line(mid + px(4)), ui::MUTED, DT_CENTER);
     } else {
         // Keep the scroll inside the content, above the status line.
         let rows_bottom = card_rect(area, a.video.clips.len() - 1, 0, dpi).bottom + px(16);
@@ -1875,52 +1932,52 @@ pub fn draw(a: &mut App, dc: HDC, area: RECT) {
             if r.bottom < area.top || r.top > area.bottom {
                 continue;
             }
-            let chosen = a.video.selected.contains(&i);
-            let back = if chosen { ui::SELECTED } else { ui::BAR };
-            ui::rounded(dc, r, px(8) as f32, back, Some(if chosen { ui::ACCENT } else { ui::LINE }));
-            let picture = RECT { left: r.left + px(5), top: r.top + px(5), right: r.right - px(5), bottom: r.top + px(5) + px(THUMB.1) };
-            ui::fill(dc, &picture, 0xFF000000);
+            if a.video.selected.contains(&i) {
+                let around = RECT { left: r.left - px(6), top: r.top - px(6), right: r.right + px(6), bottom: r.bottom + px(4) };
+                ui::rounded(dc, around, px(4) as f32, ui::SELECTED, Some(ui::ACCENT));
+            }
+            let picture = RECT { bottom: r.top + px(THUMB.1), ..r };
             let thumb = a.video.thumbs.get(&clip.path);
             if let Some((Some(image), _)) = thumb {
                 blit(dc, image, picture);
+            } else {
+                ui::fill(dc, &picture, ui::BAR);
+                ui::glyph(dc, if a.video.gallery { ui::glyph::PICTURE } else { ui::glyph::VIDEO }, picture, ui::MUTED);
             }
             let name = clip.path.file_stem().unwrap_or_default().to_string_lossy();
-            // "Clip_2026-12-16_21-50-19-677" reads better as "Clip  12-16 21:50".
-            let (game, rest_name) = library::split_name(&name);
-            let parts: Vec<&str> = rest_name.split('_').collect();
-            let title = match parts.as_slice() {
-                [kind, date, time, rest @ ..] if date.len() == 10 && time.len() >= 5 => {
-                    let tag = rest.first().map_or(String::new(), |t| format!("  {t}"));
-                    let what = game.unwrap_or(kind);
-                    format!("{what}  {} {}{tag}", &date[5..], time[..5].replace('-', ":"))
-                }
-                _ => name.to_string(),
-            };
-            let text = |top: i32, tall: i32| RECT { left: r.left + px(9), right: r.right - px(9), top, bottom: top + px(tall) };
+            let (title, when) = caption(&name);
+            let text = |top: i32, tall: i32| RECT { left: r.left + px(2), right: r.right - px(2), top, bottom: top + px(tall) };
             ui::text(dc, &title, text(picture.bottom + px(4), 18), ui::TEXT, DT_LEFT);
             let about = thumb.map_or(0.0, |t| t.1);
             let size = match clip.bytes {
                 small @ 0..100_000 => format!("{} KB", small.div_ceil(1000)),
                 big => format!("{:.1} MB", big as f64 / 1e6),
             };
-            let info = if a.video.gallery {
-                let (w, h) = ((about / 100_000.0) as u64, about as u64 % 100_000);
-                format!("{w} x {h}   {size}")
-            } else {
-                format!("{}   {size}", clock(about))
+            let info = if when.is_empty() { size } else { format!("{when}   {size}") };
+            ui::small(dc, &info, text(picture.bottom + px(22), 17), ui::MUTED, DT_LEFT);
+            // How long it is, or how big the screenshot: on the picture, where players put it.
+            let measure = match about {
+                0.0 => String::new(),
+                _ if a.video.gallery => format!("{} x {}", (about / 100_000.0) as u64, about as u64 % 100_000),
+                _ => format!("{}:{:02}", about.round() as u64 / 60, about.round() as u64 % 60),
             };
-            ui::small(dc, &info, text(picture.bottom + px(22), 16), ui::MUTED, DT_LEFT);
+            if !measure.is_empty() {
+                let wide = px(12 + 7 * measure.len() as i32);
+                let tag = RECT { left: picture.right - wide - px(4), right: picture.right - px(4), top: picture.bottom - px(22), bottom: picture.bottom - px(4) };
+                ui::rounded(dc, tag, px(3) as f32, 0xD0101010, None);
+                ui::small(dc, &measure, tag, ui::TEXT, DT_CENTER);
+            }
             if clip.starred {
-                let tag = RECT { left: picture.right - px(42), right: picture.right - px(4), top: picture.top + px(4), bottom: picture.top + px(20) };
-                ui::rounded(dc, tag, px(9) as f32, ui::ACCENT, None);
-                ui::small(dc, "Star", tag, ui::CANVAS, DT_CENTER);
+                let tag = RECT { left: picture.left + px(4), right: picture.left + px(28), top: picture.top + px(4), bottom: picture.top + px(28) };
+                ui::rounded(dc, tag, px(3) as f32, 0xD0101010, None);
+                ui::glyph(dc, ui::glyph::STAR_FULL, tag, ui::STAR);
             }
         }
     }
     if let Some((from, to)) = a.video.band {
         let r = RECT { left: from.x.min(to.x), top: from.y.min(to.y), right: from.x.max(to.x), bottom: from.y.max(to.y) };
         if r.right - r.left > 2 && r.bottom - r.top > 2 {
-            ui::rounded(dc, r, 2.0, 0x30D97757, Some(ui::ACCENT));
+            ui::rounded(dc, r, 2.0, ui::ACCENT & 0x30FF_FFFF, Some(ui::ACCENT));
         }
     }
     let age = last_clip_text(a);
@@ -1934,8 +1991,9 @@ pub fn draw(a: &mut App, dc: HDC, area: RECT) {
     if let Some(status) = status {
         // The whole reserved strip, so no sliver of the grid shows under it.
         let strip = RECT { top: area.bottom - px(28), bottom: area.bottom, ..area };
-        ui::fill(dc, &strip, ui::BAR);
-        ui::small(dc, &status, strip, ui::MUTED, DT_CENTER);
+        ui::fill(dc, &strip, ui::CANVAS);
+        let words = RECT { left: strip.left + px(16), ..strip };
+        ui::small(dc, &status, words, ui::MUTED, DT_LEFT);
     }
 }
 
@@ -2199,6 +2257,41 @@ mod tests {
         std::fs::remove_file(&out).unwrap();
         assert_eq!(&bytes[..6], b"GIF89a");
         assert!(bytes.len() > 100);
+    }
+
+    /// The address goes to curl unseen by other programs, and still has to arrive.
+    #[test]
+    fn uploads_reach_the_address() {
+        use std::io::{Read, Write};
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("http://{}/hook/secret?wait=true", server.local_addr().unwrap());
+        let answer = std::thread::spawn(move || {
+            let (mut caller, _) = server.accept().unwrap();
+            let (mut seen, mut part) = (Vec::new(), [0; 4096]);
+            while !String::from_utf8_lossy(&seen).contains("picture bytes") {
+                let n = caller.read(&mut part).unwrap();
+                assert!(n > 0, "the file never came");
+                seen.extend_from_slice(&part[..n]);
+            }
+            caller.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\ndone").unwrap();
+            String::from_utf8_lossy(&seen).into_owned()
+        });
+        let file = std::env::temp_dir().join(format!("screenrust-up & ü-{}.txt", std::process::id()));
+        std::fs::write(&file, "picture bytes").unwrap();
+        let reply = super::curl_upload(&address, "files[0]", &file);
+        std::fs::remove_file(&file).unwrap();
+        assert_eq!(reply.as_deref(), Ok("done"));
+        assert!(answer.join().unwrap().starts_with("POST /hook/secret?wait=true "));
+    }
+
+    #[test]
+    fn file_names_become_titles() {
+        let two = |a: &str, b: &str| (a.to_string(), b.to_string());
+        assert_eq!(super::caption("Clip_2026-12-06_21-50-19-677"), two("Clip", "6 Dec 21:50"));
+        assert_eq!(super::caption("Portal 2 - Clip_2026-01-16_21-50-19-677_trim"), two("Portal 2  trim", "16 Jan 21:50"));
+        for odd in ["my best_one_yet", "a_2026-13-01_1-2", "", "Clip_-_-", "é_ü_ñ"] {
+            assert_eq!(super::caption(odd), two(odd, ""));
+        }
     }
 
     #[test]

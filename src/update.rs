@@ -3,13 +3,14 @@ use crate::library;
 use std::path::{Path, PathBuf};
 use windows_sys::Win32::{Foundation::*, UI::WindowsAndMessaging::*};
 
-/// Posted with a found release: lParam owns a `Box<(bool, Result<(version, url), error>)>`.
+/// Posted with a found release: lParam owns a `Box<(bool, Result<Found, error>)>`.
 /// The bool is true for a check the user asked for, which reports its outcome.
 pub const WM_UPDATE: u32 = WM_APP + 8;
 /// Posted when the new exe is downloaded: lParam owns a `Box<Result<PathBuf, String>>`.
 pub const WM_UPDATED: u32 = WM_APP + 9;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+const HOME: &str = "https://github.com/BiggestGMG/ScreenRust/releases/download/";
 const API: &str = "https://api.github.com/repos/BiggestGMG/ScreenRust/releases/latest";
 
 /// Whether `latest` is a newer release than `current` ("v15.3.10" beats "15.3.9").
@@ -25,6 +26,46 @@ pub fn newer(latest: &str, current: &str) -> bool {
         }
     }
     false
+}
+
+/// A release: its version, the address of its exe, and the exe's SHA-256.
+type Found = (String, String, String);
+
+/// Read GitHub's answer. Each file's checksum comes before its address.
+fn release(body: &str) -> Result<Found, String> {
+    let version = library::json_value(body, "tag_name").ok_or("the release has no version")?;
+    let mut parts = body.split("\"browser_download_url\":\"");
+    let mut before = parts.next().unwrap_or_default();
+    for rest in parts {
+        let url = rest.split('"').next().unwrap_or_default();
+        if url.to_ascii_lowercase().ends_with(".exe") {
+            if !url.starts_with(HOME) {
+                return Err("the download is not from the ScreenRust page".into());
+            }
+            // Only this file's part, so another file's checksum is never taken for it.
+            let digest = before.rsplit_once("\"digest\":\"sha256:").and_then(|(_, d)| d.split('"').next());
+            let digest = digest.filter(|d| d.len() == 64).ok_or("the release has no checksum")?;
+            return Ok((version, url.to_string(), digest.to_ascii_lowercase()));
+        }
+        before = rest;
+    }
+    Err("the release has no exe to download".into())
+}
+
+/// The SHA-256 of a file, by the tool Windows ships for it.
+fn sha256(path: &Path) -> Option<String> {
+    use std::os::windows::process::CommandExt;
+    let system = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+    let out = std::process::Command::new(format!(r"{system}\System32\certutil.exe"))
+        .creation_flags(0x0800_0000) // no console window
+        .arg("-hashfile")
+        .arg(path)
+        .arg("SHA256")
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&out.stdout).to_ascii_lowercase();
+    // The words around it are in the language of Windows; the hash is the line of 64 digits.
+    text.lines().map(|l| l.replace(' ', "").trim().to_string()).find(|l| l.len() == 64 && l.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
 fn post<T>(target: isize, message: u32, value: T) {
@@ -58,24 +99,13 @@ fn curl(args: &[&str]) -> Result<String, String> {
 pub fn check(main: HWND, manual: bool) {
     let target = main as isize;
     std::thread::spawn(move || {
-        let found = curl(&["--header", "User-Agent: ScreenRust", API]).and_then(|body| {
-            let version = library::json_value(&body, "tag_name")
-                .ok_or_else(|| "the release has no version".to_string())?;
-            let url = body
-                .split("\"browser_download_url\":\"")
-                .skip(1)
-                .filter_map(|rest| rest.split('"').next())
-                .find(|u| u.to_ascii_lowercase().ends_with(".exe"))
-                .ok_or_else(|| "the release has no exe to download".to_string())?
-                .to_string();
-            Ok((version, url))
-        });
+        let found = curl(&["--header", "User-Agent: ScreenRust", API]).and_then(|body| release(&body));
         post(target, WM_UPDATE, (manual, found));
     });
 }
 
 /// Fetch the new exe in the background. The result arrives as WM_UPDATED.
-fn download(main: HWND, url: String) {
+fn download(main: HWND, url: String, digest: String) {
     let target = main as isize;
     std::thread::spawn(move || {
         let out = library::data_dir().join("update").join("ScreenRust15.exe");
@@ -84,7 +114,14 @@ fn download(main: HWND, url: String) {
             .map_err(|e| e.to_string())
             .and_then(|()| {
                 let _ = std::fs::remove_file(&out);
-                curl(&["--output", &text, &url]).map(|_| out.clone())
+                curl(&["--output", &text, &url])
+            })
+            .and_then(|_| match sha256(&out) {
+                Some(got) if got == digest => Ok(out.clone()),
+                _ => {
+                    let _ = std::fs::remove_file(&out);
+                    Err("the file does not match its checksum, so it was not installed".to_string())
+                }
             });
         post(target, WM_UPDATED, result);
     });
@@ -130,14 +167,14 @@ fn install(new: &Path) {
 /// The answers to the two background steps.
 pub fn handle(message: u32, lp: LPARAM) {
     if message == WM_UPDATE {
-        let (manual, found) = unsafe { *Box::from_raw(lp as *mut (bool, Result<(String, String), String>)) };
+        let (manual, found) = unsafe { *Box::from_raw(lp as *mut (bool, Result<Found, String>)) };
         match found {
-            Ok((version, url)) if newer(&version, VERSION) => {
+            Ok((version, url, digest)) if newer(&version, VERSION) => {
                 let text = format!(
                     "ScreenRust {version} is available. You have {VERSION}.\n\nDownload and install it now? ScreenRust will restart."
                 );
                 if crate::message(&text, MB_YESNO | MB_ICONQUESTION) == IDYES {
-                    download(crate::window(), url);
+                    download(crate::window(), url, digest);
                 }
             }
             Ok(_) if manual => {
@@ -162,7 +199,29 @@ pub fn handle(message: u32, lp: LPARAM) {
 
 #[cfg(test)]
 mod tests {
-    use super::newer;
+    use super::*;
+
+    #[test]
+    fn a_release_needs_its_own_checksum_and_address() {
+        let file = |name: &str, digest: &str| format!(r#"{{"name":"{name}","digest":{digest},"browser_download_url":"{HOME}v16.0.0/{name}"}}"#);
+        let body = |files: &[String]| format!(r#"{{"tag_name":"v16.0.0","assets":[{}]}}"#, files.join(","));
+        let sum = |c: &str| format!("\"sha256:{}\"", c.repeat(64));
+        let found = release(&body(&[file("notes.txt", &sum("b")), file("ScreenRust15.exe", &sum("A"))])).unwrap();
+        assert_eq!(found, ("v16.0.0".into(), format!("{HOME}v16.0.0/ScreenRust15.exe"), "a".repeat(64)));
+        assert!(release(&body(&[file("notes.txt", &sum("b")), file("ScreenRust15.exe", "null")])).is_err());
+        assert!(release(&body(&[file("ScreenRust15.exe", &sum("a"))]).replace("BiggestGMG", "someone")).is_err());
+        assert!(release("{}").is_err());
+    }
+
+    #[test]
+    fn files_are_hashed() {
+        let file = std::env::temp_dir().join(format!("screenrust-hash-{}", std::process::id()));
+        std::fs::write(&file, "abc").unwrap();
+        let hash = sha256(&file);
+        std::fs::remove_file(&file).unwrap();
+        assert_eq!(hash.as_deref(), Some("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"));
+        assert_eq!(sha256(&file), None);
+    }
 
     #[test]
     fn versions_compare_as_numbers() {

@@ -7,53 +7,73 @@ use windows_sys::Win32::Foundation::RECT;
 type Row = &'static [(i32, i32)];
 /// Buttons packed from the left, buttons packed from the right, and what may move into More
 /// (first goes first).
-struct Bar {
+struct Line {
     left: Row,
     right: Row,
+}
+struct Bar {
+    lines: &'static [Line],
     drop: &'static [i32],
 }
 
 const HEADER: Bar = Bar {
-    left: &[(TAB_SHOTS, 88), (TAB_VIDEO, 64), (0, 10), (NEW, 96), (0, 4), (MODE, 120), (DELAY, 108)],
-    right: &[(GALLERY, 76), (OPEN, 58), (SAVE, 72), (COPY, 58), (SHARE, 62), (MORE, 60)],
+    lines: &[Line {
+        left: &[(TAB_SHOTS, 92), (GALLERY, 70), (TAB_VIDEO, 60), (0, 8), (NEW, 90), (0, 4), (MODE, 116), (DELAY, 104)],
+        right: &[(OPEN, 58), (SAVE, 72), (COPY, 58), (SHARE, 62), (MORE, 60)],
+    }],
     drop: &[SHARE, OPEN, SAVE, COPY, DELAY, MODE],
 };
 const GALLERY_HEADER: Bar = Bar {
-    left: &[(TAB_SHOTS, 88), (TAB_VIDEO, 64), (0, 10), (NEW, 96)],
-    right: &[(GALLERY, 76), (MORE, 60)],
-    drop: &[],
-};
-const GALLERY_FOOTER: Bar = Bar {
-    left: &[(SEARCH, 88), (SORT, 96)],
-    right: &[(PLAY, 60), (COPY_FILE, 80), (STAR, 56), (RENAME, 70), (UPLOAD, 66), (DELETE, 64), (VIDEO_FOLDER, 92)],
-    drop: &[VIDEO_FOLDER, RENAME, UPLOAD, SORT, SEARCH],
+    lines: &[Line {
+        left: &[(TAB_SHOTS, 92), (GALLERY, 70), (TAB_VIDEO, 60), (0, 8), (NEW, 90)],
+        right: &[(SEARCH, 104), (SORT, 104), (MORE, 60)],
+    }],
+    drop: &[SORT, SEARCH],
 };
 const FOOTER: Bar = Bar {
-    left: &[(AUTOCOPY, 108), (AUTOSAVE, 108)],
-    right: &[(UNDO, 54), (REDO, 54), (0, 6), (ZOOM_OUT, 28), (ZOOM, 54), (ZOOM_IN, 28)],
+    lines: &[Line {
+        left: &[(AUTOCOPY, 112), (AUTOSAVE, 112)],
+        right: &[(UNDO, 54), (REDO, 54), (0, 6), (ZOOM_OUT, 28), (ZOOM, 54), (ZOOM_IN, 28)],
+    }],
     drop: &[ZOOM_OUT, ZOOM_IN, ZOOM, REDO, UNDO, AUTOSAVE, AUTOCOPY],
 };
+/// Recording on the first line; what to record, and which clips to show, on the second.
 const VIDEO_HEADER: Bar = Bar {
-    left: &[
-        (TAB_SHOTS, 88), (TAB_VIDEO, 64), (0, 10), (REC, 96), (REPLAY, 84), (0, 4), (TARGET, 132), (LENGTH, 112),
-        (RESOLUTION, 84), (RATE, 84), (FILTER, 116),
+    lines: &[
+        Line {
+            left: &[(TAB_SHOTS, 92), (GALLERY, 70), (TAB_VIDEO, 60), (0, 8), (REC, 100), (REPLAY, 92)],
+            right: &[(MORE, 60)],
+        },
+        Line {
+            left: &[(TARGET, 132), (LENGTH, 100), (RESOLUTION, 82), (RATE, 88), (0, 4), (SOUND, 88), (MIC, 72)],
+            right: &[(SEARCH, 104), (SORT, 104), (FILTER, 116)],
+        },
     ],
-    right: &[(MORE, 60)],
-    drop: &[FILTER, RATE, RESOLUTION, LENGTH, TARGET],
+    drop: &[FILTER, SORT, SEARCH, RATE, RESOLUTION, MIC, SOUND, LENGTH, TARGET],
 };
-const VIDEO_FOOTER: Bar = Bar { left: &[], right: &[], drop: &[] };
+const TRIM_HEADER: Bar = Bar {
+    lines: &[Line {
+        left: &[(TAB_SHOTS, 92), (GALLERY, 70), (TAB_VIDEO, 60), (0, 8), (REC, 100), (REPLAY, 92)],
+        right: &[(MORE, 60)],
+    }],
+    drop: &[],
+};
+const NO_FOOTER: Bar = Bar { lines: &[], drop: &[] };
 const TRIM_FOOTER: Bar = Bar {
-    left: &[
-        (TRIM_CANCEL, 72), (PLAY_PAUSE, 72), (TRIM_CUT, 82), (TRIM_UNDO, 82), (TRIM_SOUND, 84), (VOLUME, 68),
-        (SPEED, 52), (STEP, 52), (GIF, 52), (CAPTION, 76),
-    ],
-    right: &[(TRIM_SAVE, 128)],
+    lines: &[Line {
+        left: &[
+            (TRIM_CANCEL, 60), (0, 6), (PLAY_PAUSE, 66), (STEP, 52), (SPEED, 52), (VOLUME, 60), (0, 6), (TRIM_CUT, 72),
+            (TRIM_UNDO, 82), (CAPTION, 76), (GIF, 48), (0, 6), (TRIM_SOUND, 104),
+        ],
+        right: &[(TRIM_SAVE, 112)],
+    }],
     drop: &[STEP, SPEED, VOLUME, GIF, CAPTION, TRIM_SOUND],
 };
 pub const TOOLS: [i32; 9] = [PEN, PENCIL, HIGHLIGHT, ERASER, SHAPES, COLOR, SIZE, GUIDES, CROP];
-/// The Video page's two side rails: what acts on the chosen clips, and the grid's settings.
-const VIDEO_ACTIONS: [i32; 10] = [PLAY, COPY_FILE, STAR, RENAME, MERGE, MUTE_CLIP, COMPRESS, UPLOAD, DELETE, VIDEO_FOLDER];
-const VIDEO_SETTINGS: [i32; 4] = [SOUND, MIC, SEARCH, SORT];
+/// What can be done with the chosen clips or screenshots, in groups. Id 0 is a gap.
+const VIDEO_ACTIONS: &[i32] =
+    &[PLAY, STAR, RENAME, 0, COPY_FILE, UPLOAD, 0, MUTE_CLIP, COMPRESS, MERGE, 0, DELETE, 0, VIDEO_FOLDER];
+const GALLERY_ACTIONS: &[i32] = &[PLAY, STAR, RENAME, 0, COPY_FILE, UPLOAD, 0, DELETE, 0, VIDEO_FOLDER];
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Page {
@@ -70,37 +90,35 @@ pub struct Layout {
     pub top: i32,
     pub bottom: i32,
     pub rail: i32,
-    /// Width of the right-hand rail, when a page has one.
-    pub rail_right: i32,
     /// Buttons that did not fit; More offers them.
     pub hidden: Vec<i32>,
 }
 
 fn bars(page: Page) -> (&'static Bar, &'static Bar) {
     match page {
-        Page::Gallery => (&GALLERY_HEADER, &GALLERY_FOOTER),
+        Page::Gallery => (&GALLERY_HEADER, &NO_FOOTER),
         Page::Shots => (&HEADER, &FOOTER),
-        Page::Video => (&VIDEO_HEADER, &VIDEO_FOOTER),
-        Page::Trim => (&VIDEO_HEADER, &TRIM_FOOTER),
+        Page::Video => (&VIDEO_HEADER, &NO_FOOTER),
+        Page::Trim => (&TRIM_HEADER, &TRIM_FOOTER),
     }
 }
 
 pub fn all_buttons() -> impl Iterator<Item = i32> {
-    let mut ids: Vec<i32> = [&HEADER, &FOOTER, &VIDEO_HEADER, &VIDEO_FOOTER, &TRIM_FOOTER, &GALLERY_HEADER, &GALLERY_FOOTER]
+    let mut ids: Vec<i32> = [&HEADER, &FOOTER, &VIDEO_HEADER, &TRIM_HEADER, &TRIM_FOOTER, &GALLERY_HEADER]
         .into_iter()
-        .flat_map(|b| b.left.iter().chain(b.right).map(|c| c.0))
-        .filter(|&id| id != 0)
+        .flat_map(|b| b.lines)
+        .flat_map(|l| l.left.iter().chain(l.right).map(|c| c.0))
         .chain(TOOLS)
-        .chain(VIDEO_ACTIONS)
-        .chain(VIDEO_SETTINGS)
+        .chain(VIDEO_ACTIONS.iter().copied())
+        .filter(|&id| id != 0)
         .collect();
     ids.sort_unstable();
     ids.dedup();
     ids.into_iter()
 }
 
-/// (button, row, x, width) for one bar, and how many rows it took.
-fn flow(bar: &Bar, width: i32, dpi: i32, hidden: &[i32]) -> (Vec<(i32, i32, i32, i32)>, i32) {
+/// (button, row, x, width) for one line, and how many rows it took.
+fn flow(bar: &Line, width: i32, dpi: i32, hidden: &[i32]) -> (Vec<(i32, i32, i32, i32)>, i32) {
     let px = |v: i32| v * dpi / 96;
     let (margin, gap) = (px(10), px(5));
     let room = width - margin;
@@ -151,7 +169,12 @@ fn flow(bar: &Bar, width: i32, dpi: i32, hidden: &[i32]) -> (Vec<(i32, i32, i32,
 fn fit(bar: &Bar, width: i32, dpi: i32, hidden: &mut Vec<i32>) -> (Vec<(i32, i32, i32, i32)>, i32) {
     let mut candidates = bar.drop.iter();
     loop {
-        let (placed, rows) = flow(bar, width, dpi, hidden);
+        let (mut placed, mut rows) = (Vec::new(), 0);
+        for line in bar.lines {
+            let (buttons, took) = flow(line, width, dpi, hidden);
+            placed.extend(buttons.into_iter().map(|(id, row, x, w)| (id, row + rows, x, w)));
+            rows += took;
+        }
         if rows <= 2 {
             return (placed, rows);
         }
@@ -179,37 +202,36 @@ pub fn compute(client: RECT, dpi: i32, page: Page) -> Layout {
         let y = client.bottom - layout.bottom + px(4) + r * row;
         layout.buttons.push((id, RECT { left: x, top: y, right: x + w, bottom: y + px(28) }));
     }
-    if page == Page::Shots {
-        rail(&mut layout, client, dpi);
-    } else if page == Page::Video {
-        let left = text_rail(&mut layout, client, dpi, &VIDEO_ACTIONS, false);
-        let right = text_rail(&mut layout, client, dpi, &VIDEO_SETTINGS, true);
-        layout.rail = left;
-        layout.rail_right = right;
+    match page {
+        Page::Shots => rail(&mut layout, client, dpi),
+        Page::Video => actions(&mut layout, client, dpi, VIDEO_ACTIONS),
+        Page::Gallery => actions(&mut layout, client, dpi, GALLERY_ACTIONS),
+        Page::Trim => {}
     }
     layout
 }
 
-/// A vertical column of text buttons down one side of the Video page.
-/// Returns the width it takes, margins included.
-fn text_rail(layout: &mut Layout, client: RECT, dpi: i32, ids: &[i32], right: bool) -> i32 {
+/// The list of actions down the left side.
+fn actions(layout: &mut Layout, client: RECT, dpi: i32, ids: &[i32]) {
     let px = |v: i32| v * dpi / 96;
     let avail = client.bottom - layout.top - layout.bottom - px(8);
-    let count = ids.len().max(1) as i32;
-    // Shorter rows on a short window, so every button stays.
-    let step = (avail / count).clamp(px(22), px(44));
-    let fits = (avail / step).max(1) as usize; // the rest go into More
-    let width = px(96);
-    let x = if right { client.right - width - px(6) } else { px(6) };
-    for (i, &id) in ids.iter().enumerate() {
-        if i >= fits {
+    let count = ids.iter().filter(|&&id| id != 0).count() as i32;
+    let gaps = ids.len() as i32 - count;
+    // On a short window the gaps go first, then the rows get lower, then the rest moves into More.
+    let gap = if avail >= count * px(32) + gaps * px(12) { px(12) } else { 0 };
+    let step = (avail / count).clamp(px(22), px(32));
+    let (width, mut y) = (px(124), layout.top + px(8));
+    for &id in ids {
+        if id == 0 {
+            y += gap;
+        } else if y + step > client.bottom - layout.bottom {
             layout.hidden.push(id);
-            continue;
+        } else {
+            layout.buttons.push((id, RECT { left: px(6), top: y, right: px(6) + width, bottom: y + step - px(2).min(step / 6) }));
+            y += step;
         }
-        let y = layout.top + px(8) + i as i32 * step;
-        layout.buttons.push((id, RECT { left: x, top: y, right: x + width, bottom: y + step - px(2).min(step / 6) }));
     }
-    width + px(10)
+    layout.rail = width + px(12);
 }
 
 /// Full buttons with captions if they fit, else icons in one column, else icons in two.
@@ -266,13 +288,13 @@ mod tests {
     }
 
     #[test]
-    fn video_rails_fit_at_every_interface_size() {
+    fn video_actions_fit_at_every_interface_size() {
         // The interface size multiplies the Windows scale, and the window minimum does not grow with it.
         for scale in [96, 120, 144, 168, 192] {
             for (w, h) in [(584, 380), (900, 600), (1400, 800)] {
                 let client = RECT { left: 0, top: 0, right: w, bottom: h };
                 let all = compute(client, scale, Page::Video);
-                for id in VIDEO_ACTIONS.iter().chain(&VIDEO_SETTINGS) {
+                for id in VIDEO_ACTIONS {
                     if let Some((_, r)) = all.buttons.iter().find(|b| b.0 == *id) {
                         assert!(r.top >= 0 && r.bottom <= client.bottom, "button {id} off a {w}x{h} window at {scale}");
                     }
@@ -287,7 +309,7 @@ mod tests {
         for page in [Page::Shots, Page::Video, Page::Trim, Page::Gallery] {
             let layout = compute(client, 96, page);
             assert!(layout.hidden.is_empty());
-            assert_eq!(layout.top, 46);
+            assert_eq!(layout.top, if page == Page::Video { 82 } else { 46 });
         }
     }
 }
