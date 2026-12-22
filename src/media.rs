@@ -20,7 +20,7 @@ const END: u32 = MF_SOURCE_READERF_ENDOFSTREAM.0 as u32;
 pub enum Target {
     /// Same bit rate as the source (trimming).
     Same,
-    /// Land under this many bytes.
+    /// Aim for this many bytes, and never go more than 2% over.
     Fit(u64),
     /// Constant quality, so quiet scenes take little space: (quality 1-100, tallest picture).
     Quality(u32, u32),
@@ -168,11 +168,11 @@ unsafe impl Send for Writer {}
 impl Writer {
     #[cfg(test)]
     pub fn create(path: &Path, f: Format, with_audio: bool, hardware: bool) -> Result<Writer> {
-        Self::open(path, f, with_audio, hardware, true, &MFVideoFormat_H264, None)
+        Self::open(path, f, with_audio, hardware, true, &MFVideoFormat_H264, Target::Same)
     }
     /// `quality` switches the encoder from a fixed bit rate to constant quality.
     fn open(
-        path: &Path, f: Format, with_audio: bool, hardware: bool, live: bool, codec: &GUID, quality: Option<u32>,
+        path: &Path, f: Format, with_audio: bool, hardware: bool, live: bool, codec: &GUID, target: Target,
     ) -> Result<Writer> {
         let sink = sink(path, hardware, live)?;
         unsafe {
@@ -182,19 +182,30 @@ impl Writer {
                 out.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_High.0 as u32)?;
             }
             let video = sink.AddStream(&out)?;
-            let settings = match quality {
-                Some(q) => {
-                    // Offline work can afford the encoder's slowest, tightest settings.
-                    let a = attributes(&[])?;
+            let a = attributes(&[])?;
+            match target {
+                Target::Quality(q, _) | Target::Hevc(q) => {
                     a.SetUINT32(&CODECAPI_AVEncCommonRateControlMode, eAVEncCommonRateControlMode_Quality.0 as u32)?;
                     a.SetUINT32(&CODECAPI_AVEncCommonQuality, q)?;
-                    a.SetUINT32(&CODECAPI_AVEncCommonQualityVsSpeed, 100)?;
                     a.SetUINT32(&CODECAPI_AVEncMPVGOPSize, f.fps * 4)?;
-                    Some(a)
+                    if *codec == MFVideoFormat_H264 {
+                        // Measured: the tightest that Windows' encoder does. Above 90, CABAC comes out scrambled,
+                        // and pictures that depend on later ones only make the file larger.
+                        a.SetUINT32(&CODECAPI_AVEncCommonQualityVsSpeed, 75)?;
+                        a.SetUINT32(&CODECAPI_AVEncH264CABACEnable, 1)?;
+                        a.SetUINT32(&CODECAPI_AVEncMPVDefaultBPictureCount, 0)?;
+                    } else {
+                        a.SetUINT32(&CODECAPI_AVEncCommonQualityVsSpeed, 100)?;
+                    }
                 }
-                None => None,
-            };
-            sink.SetInputMediaType(video, &video_type(&MFVideoFormat_NV12, f)?, settings.as_ref())?;
+                Target::Fit(_) => {
+                    // Quiet scenes save up for busy ones; the size is checked afterwards.
+                    a.SetUINT32(&CODECAPI_AVEncCommonRateControlMode, eAVEncCommonRateControlMode_UnconstrainedVBR.0 as u32)?;
+                    a.SetUINT32(&CODECAPI_AVEncMPVGOPSize, f.fps)?;
+                }
+                Target::Same => {}
+            }
+            sink.SetInputMediaType(video, &video_type(&MFVideoFormat_NV12, f)?, &a)?;
             let audio = if with_audio {
                 let out = audio_type(&MFAudioFormat_AAC)?;
                 out.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, AUDIO_BYTES)?;
@@ -414,8 +425,8 @@ fn seek(reader: &IMFSourceReader, seconds: f64) -> Result<()> {
 
 /// Bits per second for video so a clip of `seconds` lands under `bytes`.
 pub fn bitrate_for(bytes: u64, seconds: f64) -> u32 {
-    let total = bytes as f64 * 8.0 * 0.92 / seconds.max(0.1); // leave room for the container
-    (total - AUDIO_BYTES as f64 * 8.0).clamp(150_000.0, 8_000_000.0) as u32
+    let total = bytes as f64 * 8.0 * 0.98 / seconds.max(0.1); // leave room for the container
+    (total - AUDIO_BYTES as f64 * 8.0).clamp(150_000.0, 40_000_000.0) as u32
 }
 
 /// Pictures closer together than this are not meant to be seen: 240 a second are 4 ms apart.
@@ -626,7 +637,7 @@ pub fn caption_all(input: &Path, out: &Path, ranges: &[(f64, f64)], captions: &[
         }
     };
     let format = Format { width, height, fps, bitrate };
-    let writer = Writer::open(out, format, with_audio, true, true, &MFVideoFormat_H264, None)?;
+    let writer = Writer::open(out, format, with_audio, true, true, &MFVideoFormat_H264, Target::Same)?;
     // The sound goes in before the picture: the file writer lines them up, and `catch_up` would
     // wait for pictures that are held back until their sound comes.
     if with_audio {
@@ -712,8 +723,30 @@ pub fn export_ranges(input: &Path, out: &Path, ranges: &[(f64, f64)], target: Ta
             Err(_) => drop(std::fs::remove_file(out)), // a copy that was given up halfway
         }
     }
+    // These have one encoder each, so a second try would fail in the same way.
+    if matches!(target, Target::Quality(..) | Target::Hevc(_)) {
+        return transcode(input, out, ranges, target, true, sound);
+    }
     // The graphics card does it with a tenth of the CPU time; if it refuses, the CPU will not.
-    transcode(input, out, ranges, target, true, sound).or_else(|_| transcode(input, out, ranges, target, false, sound))
+    let encode = |target| {
+        transcode(input, out, ranges, target, true, sound).or_else(|_| transcode(input, out, ranges, target, false, sound))
+    };
+    let Target::Fit(bytes) = target else { return encode(target) };
+    // Encoders keep to a bit rate only on average, so look, and aim lower if it did not fit.
+    let mut aim = bytes;
+    for _ in 0..4 {
+        encode(Target::Fit(aim))?;
+        let size = std::fs::metadata(out).map_or(u64::MAX, |m| m.len());
+        if size <= bytes + bytes / 50 {
+            return Ok(());
+        }
+        aim = (aim as f64 * bytes as f64 / size as f64 * 0.98) as u64;
+    }
+    Err(windows::core::Error::new(windows::Win32::Foundation::E_FAIL, "the clip is too long to fit in that size"))
+}
+
+fn larger() -> windows::core::Error {
+    windows::core::Error::new(windows::Win32::Foundation::E_ABORT, "this clip is already as small as that level makes it")
 }
 
 /// Wait while the disk is far behind, so what was read does not pile up in memory.
@@ -1097,15 +1130,77 @@ pub fn stored_pictures(path: &Path) -> Vec<i64> {
 
 /// Wait while the encoder is far behind, so decoded frames do not pile up in memory.
 /// Bounded, so a stalled encoder ends in an error rather than a hang.
-fn catch_up(writer: &Writer) {
+/// Returns how many bytes of picture are in the file by now.
+fn catch_up(writer: &Writer) -> u64 {
+    let mut stats = MF_SINK_WRITER_STATISTICS { cb: size_of::<MF_SINK_WRITER_STATISTICS>() as u32, ..Default::default() };
     for _ in 0..500 {
-        let mut stats = MF_SINK_WRITER_STATISTICS { cb: size_of::<MF_SINK_WRITER_STATISTICS>() as u32, ..Default::default() };
         let behind = unsafe { writer.sink.GetStatistics(writer.video, &mut stats) }
             .map(|()| stats.qwNumSamplesReceived.saturating_sub(stats.qwNumSamplesEncoded));
         if !behind.is_ok_and(|n| n > 30) {
-            return;
+            break;
         }
         unsafe { windows_sys::Win32::System::Threading::Sleep(1) };
+    }
+    stats.qwByteCountProcessed
+}
+
+/// Which old pixels each new one covers: the first, and how much of it that one and the next ones
+/// fill, out of 256.
+fn shares<const P: usize>(old: usize, new: usize) -> Vec<(usize, [u16; P])> {
+    (0..new)
+        .map(|i| {
+            let (a, b) = (i * old, (i + 1) * old); // in steps of 1/new of an old pixel
+            let upto = |x: usize| ((x * new).clamp(a, b) - a) * 256 / old;
+            (a / new, std::array::from_fn(|x| (upto(a / new + x + 1) - upto(a / new + x)) as u16))
+        })
+        .collect()
+}
+
+/// Make an NV12 picture smaller by averaging what falls on each new pixel. Closer to the original
+/// than the scaler in Windows, which leaves ripples along edges, and less work.
+fn shrink(from: &[u8], old: (usize, usize), new: (usize, usize), out: &mut Vec<u8>) {
+    out.resize(new.0 * new.1 * 3 / 2, 0);
+    // A new pixel touches one old one more than the sizes differ by, at both ends.
+    match (old.0.div_ceil(new.0)).max(old.1.div_ceil(new.1)) {
+        0..=2 => shrink_by::<3>(from, old, new, out),
+        3..=7 => shrink_by::<8>(from, old, new, out),
+        _ => shrink_by::<64>(from, old, new, out),
+    }
+}
+
+fn shrink_by<const P: usize>(from: &[u8], (sw, sh): (usize, usize), (w, h): (usize, usize), out: &mut [u8]) {
+    let (luma, color) = out.split_at_mut(w * h);
+    let (columns, rows) = (shares::<P>(sw, w), shares::<P>(sh, h));
+    let (half_columns, half_rows) = (shares::<P>(sw / 2, w / 2), shares::<P>(sh / 2, h / 2));
+    let band = h.div_ceil(3);
+    std::thread::scope(|threads| {
+        for (rows, out) in rows.chunks(band).zip(luma.chunks_mut(band * w)) {
+            let columns = &columns;
+            threads.spawn(move || shrink_rows::<1, P>(from, sw, columns, rows, out));
+        }
+        shrink_rows::<2, P>(&from[sw * sh..], sw / 2, &half_columns, &half_rows, color);
+    });
+}
+
+/// `N` values a pixel: one for brightness, two for colour.
+fn shrink_rows<const N: usize, const P: usize>(
+    from: &[u8], sw: usize, columns: &[(usize, [u16; P])], rows: &[(usize, [u16; P])], out: &mut [u8],
+) {
+    let mut line = vec![0u16; (sw + P) * N]; // 255 * 256 still fits
+    for ((first, parts), out) in rows.iter().zip(out.chunks_exact_mut(columns.len() * N)) {
+        line.fill(0);
+        for (y, &part) in parts.iter().enumerate().filter(|p| *p.1 > 0) {
+            for (sum, &p) in line.iter_mut().zip(&from[(first + y) * sw * N..][..sw * N]) {
+                *sum += p as u16 * part;
+            }
+        }
+        for ((first, parts), out) in columns.iter().zip(out.chunks_exact_mut(N)) {
+            let line = &line[first * N..][..P * N];
+            for (c, out) in out.iter_mut().enumerate() {
+                let sum: u32 = (0..P).map(|x| line[x * N + c] as u32 * parts[x] as u32).sum();
+                *out = ((sum + (1 << 15)) >> 16) as u8;
+            }
+        }
     }
 }
 
@@ -1133,14 +1228,17 @@ fn transcode(input: &Path, out: &Path, ranges: &[(f64, f64)], target: Target, ha
         Target::Quality(_, tallest) => tallest,
         _ => height,
     };
+    let old = (width as usize, height as usize);
     (width, height) = crate::record::output_size(width, height, limit);
+    let new = (width as usize, height as usize);
+    let smaller = new != old;
     if matches!(target, Target::Fit(_)) {
         fps = fps.min(30);
     }
     let format = Format { width, height, fps, bitrate };
     unsafe {
         let video = media_type(&MFMediaType_Video, &MFVideoFormat_NV12)?;
-        video.SetUINT64(&MF_MT_FRAME_SIZE, pair(width, height))?;
+        video.SetUINT64(&MF_MT_FRAME_SIZE, size)?;
         video.SetUINT64(&MF_MT_FRAME_RATE, pair(fps, 1))?;
         source.SetCurrentMediaType(VIDEO, None, &video)?;
         if has_audio {
@@ -1152,12 +1250,21 @@ fn transcode(input: &Path, out: &Path, ranges: &[(f64, f64)], target: Target, ha
     }
     let writer = match target {
         // The CPU encoder packs tighter at a constant quality.
-        Target::Quality(q, _) => Writer::open(out, format, has_audio, false, true, &MFVideoFormat_H264, Some(q))?,
-        Target::Hevc(q) => Writer::open(out, format, has_audio, true, true, &MFVideoFormat_HEVC, Some(q))?,
+        Target::Quality(q, tallest) => {
+            // A picture made smaller looks as close to the original with a little less.
+            let q = if smaller { q.saturating_sub(2) } else { q };
+            Writer::open(out, format, has_audio, false, true, &MFVideoFormat_H264, Target::Quality(q, tallest))?
+        }
+        Target::Hevc(_) => Writer::open(out, format, has_audio, true, true, &MFVideoFormat_HEVC, target)?,
         // Trimming and fitting use the graphics card (about a tenth of the CPU time),
         // unless recording is using its encoder.
         // Recording uses one encoder session, which leaves the card's second one free.
-        _ => Writer::open(out, format, has_audio, hardware, true, &MFVideoFormat_H264, None)?,
+        _ => Writer::open(out, format, has_audio, hardware, true, &MFVideoFormat_H264, target)?,
+    };
+    // Once it is larger than the original there is no point in going on.
+    let most = match target {
+        Target::Quality(..) | Target::Hevc(_) => std::fs::metadata(input).map_or(u64::MAX, |m| m.len()),
+        _ => u64::MAX,
     };
     let picture = video_stream(&source)?;
     let mut offset = 0i64; // where the next piece begins in the new file
@@ -1175,15 +1282,18 @@ fn transcode(input: &Path, out: &Path, ranges: &[(f64, f64)], target: Target, ha
         let mut finished = [false; 2];
         // The picture that is up: since when, when it last changed, and itself.
         let mut shown: Option<(i64, i64, IMFSample)> = None;
-        let mut packed = Vec::new();
+        let (mut packed, mut small) = (Vec::new(), Vec::new());
         let mut put = |stream: u32, decoded: &IMFSample, time: i64, length: i64| -> Result<()> {
             unsafe {
                 // A copy in a fresh sample: decoded ones carry their old timestamps along in
                 // attributes, and their buffers go back to the decoder.
                 let buffer = decoded.ConvertToContiguousBuffer()?;
                 let fresh = if stream == picture {
-                    pack(&buffer, width as usize, height as usize, &mut packed)?;
-                    sample(&packed, offset + time - start, length)?
+                    pack(&buffer, old.0, old.1, &mut packed)?;
+                    if smaller {
+                        shrink(&packed, old, new, &mut small);
+                    }
+                    sample(if smaller { &small } else { &packed }, offset + time - start, length)?
                 } else {
                     let (mut data, mut len) = (std::ptr::null_mut(), 0);
                     buffer.Lock(&mut data, None, Some(&mut len))?;
@@ -1191,8 +1301,8 @@ fn transcode(input: &Path, out: &Path, ranges: &[(f64, f64)], target: Target, ha
                     buffer.Unlock()?;
                     fresh?
                 };
-                if stream == picture {
-                    catch_up(&writer);
+                if stream == picture && catch_up(&writer) > most {
+                    return Err(larger());
                 }
                 let target = if stream == picture { Some(writer.video) } else { writer.audio };
                 if let Some(target) = target {
@@ -1687,5 +1797,20 @@ mod tests {
         let rate = super::bitrate_for(20_000_000, 60.0);
         assert!((rate as f64 + 96_000.0) * 60.0 / 8.0 < 20_000_000.0);
         assert_eq!(super::bitrate_for(1_000, 60.0), 150_000);
+    }
+
+    #[test]
+    fn a_smaller_picture_is_the_average_of_the_large_one() {
+        for (old, new) in [((1920, 1080), (1280, 720)), ((1854, 638), (1394, 480)), ((640, 360), (80, 44)), ((1366, 768), (640, 358))] {
+            let flat = [vec![200u8; old.0 * old.1], [90, 160].repeat(old.0 * old.1 / 4)].concat();
+            let mut out = Vec::new();
+            super::shrink(&flat, old, new, &mut out);
+            assert!(out[..new.0 * new.1].iter().all(|&p| p == 200) && out[new.0 * new.1..].chunks(2).all(|p| p == [90, 160]), "{old:?}");
+        }
+        // Brighter to the right: every pixel is the mean of the three columns below it.
+        let ramp: Vec<u8> = (0..6 * 6 * 3 / 2).map(|i| if i < 36 { (i % 6 * 30) as u8 } else { 128 }).collect();
+        let mut out = Vec::new();
+        super::shrink(&ramp, (6, 6), (2, 2), &mut out);
+        assert!(out[0].abs_diff(30) <= 1 && out[1].abs_diff(120) <= 1, "{out:?}");
     }
 }

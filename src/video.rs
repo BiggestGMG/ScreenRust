@@ -1124,8 +1124,8 @@ fn next_job() {
     };
     let (tag, target) = [
         ("20MB", media::Target::Fit(DISCORD_BYTES)),
-        ("compressed", media::Target::Quality(65, 4320)),
-        ("small", media::Target::Quality(45, 720)),
+        ("compressed", media::Target::Quality(67, 4320)),
+        ("small", media::Target::Quality(46, 720)),
         ("hevc", media::Target::Hevc(60)),
     ][level.min(3)];
     export("Compressing...", path, tag, vec![(0.0, seconds)], target, Vec::new(), true);
