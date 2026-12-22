@@ -756,6 +756,51 @@ fn capture(
 mod tests {
     use super::*;
 
+    /// A still screen is recorded as a picture a second, which makes the file's frame rate tiny.
+    #[test]
+    fn a_trim_after_a_still_part_starts_at_the_cut() {
+        media::startup().unwrap();
+        let f = Format { width: 640, height: 368, fps: 30, bitrate: 2_000_000 };
+        let step = SECOND / 30;
+        let mut encoder = Video::new(None, f, Codec::H264).unwrap();
+        let mut packets = Vec::new();
+        let times: Vec<i64> = (0..20).map(|s| s * SECOND).chain((0..60).map(|i| 20 * SECOND + i * step)).collect();
+        for (i, &time) in times.iter().enumerate() {
+            let mut nv12 = vec![20 + i as u8 * 2; 640 * 368];
+            nv12.resize(640 * 368 * 3 / 2, 128);
+            let key = i < 20 || (i - 20) % 30 == 0;
+            encoder.encode(encoder::memory_frame(&nv12, time, step).unwrap(), key, &mut packets).unwrap();
+        }
+        encoder.drain(&mut packets).unwrap();
+        let kinds = (Kind(encoder.output_type().unwrap()), None, None);
+        let out = std::env::temp_dir().join(format!("screenrust-still-{}.mp4", std::process::id()));
+        let trimmed = out.with_extension("cut.mp4");
+        save(packets, &[], &[], &kinds, 0, 22 * SECOND, &out).unwrap();
+        // 20.5 s in is picture 15 of the lively part, and 4.5 s in is the still picture of 4 s.
+        media::copy_ranges(&out, &trimmed, &[(4.5, 5.5), (20.5, 21.5)], true).unwrap();
+        let mut seen = Vec::new();
+        media::decode_nv12(&trimmed, 640, 368, |time, picture| {
+            seen.push((time / 10_000, (picture[640 * 180 + 320] as i64 - 20 + 1) / 2));
+            Ok(())
+        })
+        .unwrap();
+        let length = media::duration(&trimmed).unwrap();
+        for p in [out, trimmed] {
+            std::fs::remove_file(p).unwrap();
+        }
+        assert!((length - 2.0).abs() < 0.05, "{length}");
+        assert_eq!(seen.len(), 2 + 30, "{seen:?}");
+        for (i, &(time, shown)) in seen.iter().enumerate() {
+            // Milliseconds in the new file, and the picture that belongs there.
+            let (at, picture) = match i {
+                0 => (0, 4),
+                1 => (500, 5),
+                _ => (1000 + (i as i64 - 2) * 1000 / 30, 20 + 15 + i as i64 - 2),
+            };
+            assert!((time - at).abs() <= 9 && (shown - picture).abs() <= 1, "{i}: {seen:?}");
+        }
+    }
+
     /// Every picture has its own brightness, so the file itself shows where the clip begins.
     #[test]
     fn an_exact_clip_begins_at_the_cut_without_encoding() {
@@ -789,6 +834,22 @@ mod tests {
             Ok(())
         })
         .unwrap();
+        // Trimmed without encoding, each piece opens with the picture at its cut.
+        let trimmed = out.with_extension("cut.mp4");
+        // The clip starts at picture 45.3, so 0.41 s in is picture 57.6 and 1.01 s in is 75.6.
+        media::copy_ranges(&out, &trimmed, &[(0.41, 0.8), (1.01, 1.4)], true).unwrap();
+        assert!((media::duration(&trimmed).unwrap() - 0.78).abs() < 0.05);
+        let mut kept = Vec::new();
+        media::decode_nv12(&trimmed, 640, 368, |time, picture| {
+            kept.push((time, (picture[640 * 180 + 320] as i64 - 20 + 1) / 2));
+            Ok(())
+        })
+        .unwrap();
+        std::fs::remove_file(&trimmed).unwrap();
+        println!("{kept:?}");
+        let second = kept.iter().position(|p| p.0 >= 38 * SECOND / 100).unwrap();
+        assert!((57..=58).contains(&kept[0].1) && (74..=76).contains(&kept[second].1), "{kept:?}");
+        assert!(kept.windows(2).all(|w| w[1].0 > w[0].0 && w[1].1 >= w[0].1), "{kept:?}");
         match std::env::var_os("KEEP") {
             Some(to) => std::fs::rename(&out, to).unwrap(),
             None => std::fs::remove_file(&out).unwrap(),
