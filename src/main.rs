@@ -544,6 +544,9 @@ fn show_window() {
         ShowWindow(main, SW_SHOW);
         SetForegroundWindow(main);
     }
+    if app(|a| a.library()) {
+        video::refresh(); // files may have changed while the window was hidden
+    }
     repaint();
 }
 

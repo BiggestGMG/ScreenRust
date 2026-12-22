@@ -1739,7 +1739,10 @@ pub fn handle(message: Message) {
         }
         Message::Thumbnail(path, image, seconds) => {
             app(|a| {
-                a.video.thumbs.insert(path, (image, seconds));
+                // Without an entry the list was read again since: let the card ask again.
+                if image.is_some() || a.video.thumbs.contains_key(&path) {
+                    a.video.thumbs.insert(path, (image, seconds));
+                }
             })
         }
         Message::Exported(result) => {
