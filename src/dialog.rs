@@ -146,6 +146,11 @@ fn heading(flags: u32) -> &'static str {
     }
 }
 
+/// An edit box only starts a new line at "\r\n".
+fn edit_text(text: &str) -> String {
+    text.lines().collect::<Vec<_>>().join("\r\n")
+}
+
 /// A message in ScreenRust's own colors. Returns IDOK, IDYES or IDNO, as `message` always did.
 pub fn message(text: &str, flags: u32) -> i32 {
     unsafe {
@@ -165,12 +170,15 @@ pub fn message(text: &str, flags: u32) -> i32 {
         GetWindowRect(owner, &mut at);
         // About 70 characters a line, and a scroll bar for the rest.
         let lines: i32 = text.lines().map(|l| (l.chars().count() as i32 / 70) + 1).sum::<i32>().max(1);
-        let body = (lines * 20).clamp(40, 280);
-        let (w, h) = (px(560), px(116 + body));
+        let body = (lines * 20).clamp(20, 280);
+        let style = WS_POPUP | WS_CAPTION | WS_SYSMENU;
+        // The title bar comes on top of the height the text and the buttons need.
+        let mut frame = RECT { left: 0, top: 0, right: px(560), bottom: px(110 + body) };
+        AdjustWindowRectEx(&mut frame, style, 0, WS_EX_DLGMODALFRAME);
+        let (w, h) = (frame.right - frame.left, frame.bottom - frame.top);
         let r = centered(at, w.min(at.right - at.left - px(40)), h.min(at.bottom - at.top - px(40)));
         let heading = heading(flags);
-        let mut body_text: Vec<u16> = text.encode_utf16().collect();
-        body_text.push(0);
+        let body_text = wide(&edit_text(text));
         let mut ask = Box::new(Ask {
             heading,
             body: body_text,
@@ -181,7 +189,7 @@ pub fn message(text: &str, flags: u32) -> i32 {
         });
         let title = wide("ScreenRust");
         let hwnd = CreateWindowExW(
-            WS_EX_DLGMODALFRAME, class.as_ptr(), title.as_ptr(), WS_POPUP | WS_CAPTION | WS_SYSMENU,
+            WS_EX_DLGMODALFRAME, class.as_ptr(), title.as_ptr(), style,
             r.left, r.top, r.right - r.left, r.bottom - r.top, owner, null_mut(), instance,
             (&raw mut *ask).cast(),
         );
@@ -225,6 +233,11 @@ mod tests {
     fn each_kind_has_its_own_heading() {
         let all = [MB_ICONERROR, MB_YESNO | MB_ICONWARNING, MB_YESNO | MB_ICONQUESTION, MB_ICONINFORMATION, 0].map(heading);
         assert_eq!(all, ["Error", "Warning", "Question", "ScreenRust", "ScreenRust"]);
+    }
+
+    #[test]
+    fn lines_break_in_the_edit_box() {
+        assert_eq!(edit_text("a\nb\r\nc"), "a\r\nb\r\nc");
     }
 
     #[test]

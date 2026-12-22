@@ -1854,10 +1854,10 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 };
             }
             WM_SHOWWINDOW if wp == 0 => {
-                video::pause();
+                video::hidden();
                 return DefWindowProcW(hwnd, msg, wp, lp);
             }
-            WM_SIZE if wp == SIZE_MINIMIZED as usize => video::pause(),
+            WM_SIZE if wp == SIZE_MINIMIZED as usize => video::hidden(),
             WM_SIZE => {
                 layout();
                 video::place_player();

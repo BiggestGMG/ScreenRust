@@ -102,6 +102,7 @@ pub struct State {
     pub band: Option<(POINT, POINT)>,             // the box being dragged
     press: Option<(POINT, Option<usize>, BTreeSet<usize>)>, // mouse down: where, card, selection before
     queue: VecDeque<(PathBuf, usize, f64, u64)>,  // files still to compress
+    skipped: Vec<String>,                         // files of this batch that could not be read
     last_clip: Option<std::time::SystemTime>,     // newest replay clip (not manual recordings)
     age_shown: String,                            // the "last clip" text as last drawn
     scroll: i32,
@@ -670,7 +671,7 @@ fn load_thumbs(target: isize, missing: Vec<PathBuf>) {
     std::thread::spawn(move || {
         unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
         let _ = media::startup();
-        let cache = thumb_cache();
+        let mut cache = thumb_cache();
         loop {
             let mut wanted = WANTED.lock().unwrap();
             let Some(path) = wanted.0.pop() else {
@@ -678,14 +679,28 @@ fn load_thumbs(target: isize, missing: Vec<PathBuf>) {
                 return;
             };
             drop(wanted);
-            let (image, about) = make_thumb(&path, &cache);
+            let (image, about) = make_thumb(&path, &mut cache);
             post(target, Message::Thumbnail(path, image, about));
         }
     });
 }
 
+/// The window went out of sight: pause, and leave the processor to the game. Cards still
+/// waiting for a picture ask again when they are next painted.
+pub fn hidden() {
+    pause();
+    let waiting = std::mem::take(&mut WANTED.lock().unwrap().0);
+    app(|a| forget_waiting(a, &waiting));
+}
+
+fn forget_waiting(a: &mut App, waiting: &[PathBuf]) {
+    for path in waiting {
+        a.video.thumbs.remove(path);
+    }
+}
+
 /// The picture for a card and the value under it, kept on disk so the next run skips the decode.
-fn make_thumb(path: &Path, cache: &HashMap<String, (PathBuf, f64)>) -> (Option<Bitmap>, f64) {
+fn make_thumb(path: &Path, cache: &mut HashMap<String, (PathBuf, f64)>) -> (Option<Bitmap>, f64) {
     let key = thumb_hash(path);
     if let Some((file, about)) = key.as_ref().and_then(|k| cache.get(k))
         && let Ok(image) = crate::gfx::load(file)
@@ -705,7 +720,10 @@ fn make_thumb(path: &Path, cache: &HashMap<String, (PathBuf, f64)>) -> (Option<B
     if let (Some(image), Some(key)) = (&image, key) {
         let dir = library::data_dir().join(THUMB_DIR);
         let _ = std::fs::create_dir_all(&dir);
-        let _ = crate::gfx::save(image, &dir.join(format!("{key}-{about}.png")));
+        let file = dir.join(format!("{key}-{about}.png"));
+        if crate::gfx::save(image, &file).is_ok() {
+            cache.insert(key, (file, about));
+        }
     }
     (image, about)
 }
@@ -1026,7 +1044,7 @@ fn export(
     if out.exists() {
         let text = format!("{} already exists. Replace it?", out.file_name().unwrap_or_default().to_string_lossy());
         if crate::message(&text, MB_YESNO | MB_ICONQUESTION) != IDYES {
-            return;
+            return next_job(); // the rest of a batch goes on
         }
     }
     app(|a| a.video.busy = Some(label));
@@ -1075,13 +1093,27 @@ pub fn compress(level: usize) {
     next_job();
 }
 
+fn skipped_text(names: &[String]) -> String {
+    let more = if names.len() > 5 { format!("\nand {} more", names.len() - 5) } else { String::new() };
+    format!("Not compressed, because the file could not be read:\n{}{more}", names[..names.len().min(5)].join("\n"))
+}
+
 fn next_job() {
     let (path, level, seconds) = loop {
-        let Some((path, level, known, _)) = app(|a| a.video.queue.pop_front()) else { return };
+        let Some((path, level, known, _)) = app(|a| a.video.queue.pop_front()) else {
+            // Told once, at the end, so a batch does not stop to wait for an answer.
+            let skipped = app(|a| std::mem::take(&mut a.video.skipped));
+            if !skipped.is_empty() {
+                crate::redraw_all();
+                crate::message(&skipped_text(&skipped), MB_ICONWARNING);
+            }
+            return;
+        };
         let seconds = length_of(&path, known);
         if seconds > 0.0 {
             break (path, level, seconds);
         }
+        app(|a| a.video.skipped.push(path.file_name().unwrap_or_default().to_string_lossy().into_owned()));
     };
     let (tag, target) = [
         ("20MB", media::Target::Fit(DISCORD_BYTES)),
@@ -1140,6 +1172,7 @@ pub fn open_trim() {
     let Some((path, _, known)) = selected() else { return };
     let length = length_of(&path, known);
     if length <= 0.0 {
+        crate::message("Could not play this clip: the file could not be read. It may be damaged or still recording.", MB_ICONWARNING);
         return;
     }
     let area = content_area();
@@ -2303,6 +2336,27 @@ mod tests {
         assert!(drag_scroll(&mut a, area, WM_LBUTTONDOWN, 1, at(895, track.bottom - 1)));
         assert_eq!(a.video.scroll, max);
         assert!(!drag_scroll(&mut a, area, WM_LBUTTONDOWN, 1, at(300, 300)));
+    }
+
+    #[test]
+    fn a_hidden_window_drops_the_thumbnail_queue() {
+        use super::*;
+        let mut a = crate::new_app();
+        let [waiting, loading, done] = ["waiting.mp4", "loading.mp4", "done.mp4"].map(PathBuf::from);
+        for p in [&waiting, &loading] {
+            a.video.thumbs.insert(p.clone(), (None, 0.0));
+        }
+        a.video.thumbs.insert(done.clone(), (Some(Bitmap::new(1, 1)), 5.0));
+        forget_waiting(&mut a, std::slice::from_ref(&waiting));
+        assert!(!a.video.thumbs.contains_key(&waiting), "it must ask again");
+        assert!(a.video.thumbs.contains_key(&loading) && a.video.thumbs.contains_key(&done));
+    }
+
+    #[test]
+    fn skipped_files_are_named() {
+        let names: Vec<String> = (1..=7).map(|i| format!("{i}.mp4")).collect();
+        assert!(super::skipped_text(&names[..1]).ends_with(":\n1.mp4"));
+        assert!(super::skipped_text(&names).ends_with("5.mp4\nand 2 more"));
     }
 
     #[test]
