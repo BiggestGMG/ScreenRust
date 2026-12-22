@@ -145,7 +145,7 @@ fn game_frame_rate_with_and_without_recording() {
         app_sound: false, exact: true, favor_recording: std::env::var_os("FAVOR").is_some(),
         codec: std::env::var("CODEC").ok().and_then(|v| v.parse().ok()).unwrap_or(0),
         quality: std::env::var("QUALITY").ok().and_then(|v| v.parse().ok()).unwrap_or(0),
-        separate_mic: false,
+        separate_mic: false, border: false,
     };
     game.run(2); // warm up
     // Short alternating rounds, and the middle result: other programs and the card's
@@ -186,7 +186,7 @@ fn game_frame_rate_while_saving_a_clip() {
     let config = Config {
         resolution: pick("RES", 3), rate: pick("FPS", 3), sound: true, mic: false, keep: 15, monitor: 0, window: 0,
         app_sound: false, exact: std::env::var_os("INSTANT").is_none(), favor_recording: false, codec: pick("CODEC", 0),
-        quality: pick("QUALITY", 1), separate_mic: false,
+        quality: pick("QUALITY", 1), separate_mic: false, border: false,
     };
     let clips = pick("CLIPS", 1);
     let (send, saved) = std::sync::mpsc::channel();
@@ -245,7 +245,7 @@ fn a_busy_recorder_can_be_stopped() {
     let out = std::env::temp_dir().join(format!("screenrust-stop-{}", std::process::id()));
     let config = Config {
         resolution: 3, rate: 3, sound: true, mic: false, keep: 15, monitor: 0, window: 0, app_sound: false, exact: true,
-        favor_recording: false, codec: 0, quality: 1, separate_mic: false,
+        favor_recording: false, codec: 0, quality: 1, separate_mic: false, border: false,
     };
     std::thread::spawn(|| {
         let cores = Cores::new();

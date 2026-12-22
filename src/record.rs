@@ -51,6 +51,7 @@ pub struct Config {
     pub codec: usize,    // index into crate::video::CODECS
     pub quality: usize,  // index into crate::video::QUALITY
     pub separate_mic: bool, // write the microphone as its own audio track
+    pub border: bool, // the yellow border around a recorded window; off cuts it out of the screen on Windows 10
 }
 
 /// The strings are the game or app name that goes into the file name.
@@ -445,6 +446,7 @@ fn capture(
     let (mut width, mut height) = fit_size(from, target.unwrap_or(from.1));
     let fps = RATES.get(config.rate).copied().unwrap_or(monitor.hz.max(15));
     let mut format = Format { width, height, fps, bitrate: bitrate(height, fps, quality) };
+    gpu::CAPTURE_BORDER.store(config.border, Relaxed);
     let mut screen = Screen::new(index, config.window, (width, height), fps)?;
     if screen.cropping() {
         report(Event::Warning(
@@ -908,7 +910,7 @@ mod live {
         crate::gfx::gdiplus_start();
         let out = PathBuf::from(std::env::var_os("SCREENRUST_TEST_DIR").expect("SCREENRUST_TEST_DIR"));
         let pick = |name: &str, fallback| std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(fallback);
-        let config = Config { resolution: pick("RES", 2), rate: pick("FPS", 2), sound: true, mic: false, keep: 10, exact: std::env::var_os("INSTANT").is_none(), favor_recording: false, monitor: 0, window: pick_window(), app_sound: std::env::var_os("APP").is_some(), codec: pick("CODEC", 0), quality: pick("QUALITY", 0), separate_mic: false };
+        let config = Config { resolution: pick("RES", 2), rate: pick("FPS", 2), sound: true, mic: false, keep: 10, exact: std::env::var_os("INSTANT").is_none(), favor_recording: false, monitor: 0, window: pick_window(), app_sound: std::env::var_os("APP").is_some(), codec: pick("CODEC", 0), quality: pick("QUALITY", 0), separate_mic: false, border: false };
         let events = Arc::new(std::sync::Mutex::new(Vec::new()));
         let seen = events.clone();
         let cpu = cpu_seconds();

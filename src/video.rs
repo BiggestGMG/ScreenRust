@@ -151,6 +151,7 @@ fn config(a: &App) -> Config {
     Config { resolution: s.resolution, rate: s.rate, sound: s.sound, mic: s.mic, keep: CLIP_LENGTHS[s.length],
         monitor: s.monitor, window: target(a), app_sound: s.app_sound, exact: s.exact, favor_recording: s.favor_recording,
         codec: s.codec, quality: s.quality, separate_mic: s.separate_mic,
+        border: if gpu::windows_11() { s.capture_border } else { !s.cut_window },
     }
 }
 
@@ -457,7 +458,6 @@ pub fn watch_for_game() {
 
 /// Start, stop or restart the capture thread to match the settings.
 pub fn apply() {
-    gpu::CAPTURE_BORDER.store(app(|a| a.settings.capture_border), Relaxed);
     let (wanted, running, main, replay, key, record_key, recording) = app(|a| {
         let alive = a.video.recorder.as_ref().is_some_and(Recorder::alive);
         let wanted = ((replaying(a) || a.video.recording.is_some()) && has_target(a)).then(|| config(a));

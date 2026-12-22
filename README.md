@@ -21,7 +21,7 @@ This produces `ScreenRust<version>.exe` in the project folder.
 
 ## Notes
 
-- Windows 10 2004 or newer. Window recording shows a yellow border on Windows 10.
+- Windows 10 2004 or newer. Window recording shows a yellow border on Windows 10, unless you turn on the option that trims the window out of the screen.
 - Files go to `Pictures\ScreenRust\Screenshots` and a videos folder you can change in the app.
 
 ## License
