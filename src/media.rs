@@ -425,7 +425,7 @@ fn seek(reader: &IMFSourceReader, seconds: f64) -> Result<()> {
 
 /// Bits per second for video so a clip of `seconds` lands under `bytes`.
 pub fn bitrate_for(bytes: u64, seconds: f64) -> u32 {
-    let total = bytes as f64 * 8.0 * 0.98 / seconds.max(0.1); // leave room for the container
+    let total = bytes as f64 * 8.0 * 0.96 / seconds.max(0.1); // for the container, and for encoders that run over
     (total - AUDIO_BYTES as f64 * 8.0).clamp(150_000.0, 40_000_000.0) as u32
 }
 
@@ -740,7 +740,12 @@ pub fn export_ranges(input: &Path, out: &Path, ranges: &[(f64, f64)], target: Ta
         if size <= bytes + bytes / 50 {
             return Ok(());
         }
-        aim = (aim as f64 * bytes as f64 / size as f64 * 0.98) as u64;
+        let lower = (aim as f64 * bytes as f64 / size as f64 * 0.98) as u64;
+        let seconds = ranges.iter().map(|r| r.1 - r.0).sum();
+        if bitrate_for(lower, seconds) == bitrate_for(aim, seconds) {
+            break; // as low as it goes
+        }
+        aim = lower;
     }
     Err(windows::core::Error::new(windows::Win32::Foundation::E_FAIL, "the clip is too long to fit in that size"))
 }
