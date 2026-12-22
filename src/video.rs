@@ -4,7 +4,7 @@ use crate::record::{self, Command, Config, Event, Recorder};
 use crate::{App, app, gpu, hotkey, library, media, player::Player, popup, tray, ui};
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering::Relaxed;
+use std::sync::{Mutex, atomic::Ordering::Relaxed};
 use std::{ptr::null, ptr::null_mut, time::Instant};
 use windows_sys::Win32::{
     Foundation::*, Graphics::Gdi::*, System::DataExchange::*, System::Memory::*, System::Threading::*,
@@ -43,6 +43,7 @@ pub fn check_codec() {
 const DISCORD_BYTES: u64 = 19_500_000; // the free limit is 20 MB
 const CARD: (i32, i32) = (192, 150); // logical card size
 const THUMB: (i32, i32) = (192, 108);
+const THUMBS_KEPT: usize = 1000; // in memory, 80 KB each; more than the largest screen shows
 const THUMB_DIR: &str = "thumbs-192"; // named for the size, so older, smaller ones are not used
 const MAX_GIF_FRAMES: usize = 600; // keeps a long range from making a huge file
 const RECORD_TIMER: usize = 2;
@@ -56,7 +57,6 @@ pub enum Message {
     Uploaded(usize, Vec<(PathBuf, Result<String, String>)>),
     BackedUp(Result<(), String>),
     TrimFrames(Vec<Bitmap>),
-    Opened,
 }
 
 pub struct Clip {
@@ -111,7 +111,6 @@ pub struct State {
     pub auto: bool,                 // replay switched on because a game is fullscreen
     pub countdown: Option<Instant>,  // counting down before a manual recording starts
     away: u32,                      // checks since the game was last seen
-    stale: bool,                    // thumbnails were put off while the window was hidden
     warned: bool,                   // the storage limit warning was shown
     pub window: isize,              // a window picked to record; 0 for none
     game: isize,                    // the game window last seen
@@ -129,11 +128,6 @@ fn window() -> HWND {
 fn background(work: impl FnOnce() -> Message + Send + 'static) {
     let target = window() as isize;
     std::thread::spawn(move || post(target, work()));
-}
-
-/// The window came to the front: fetch the thumbnails that were put off.
-pub fn opened(window: HWND) {
-    post(window as isize, Message::Opened);
 }
 
 fn post(window: isize, message: Message) {
@@ -616,7 +610,7 @@ fn files(folder: &Path, wanted: &[&str]) -> Vec<(std::time::SystemTime, Clip)> {
     all
 }
 
-/// Re-read the folder and fetch missing thumbnails.
+/// Re-read the folder.
 pub fn refresh() {
     let (gallery, search, sort) = app(|a| (a.video.gallery, a.video.search.to_lowercase(), a.video.sort));
     let folder = if gallery { library::screenshots() } else { library::videos() };
@@ -651,60 +645,69 @@ pub fn refresh() {
     }
     clips.retain(|c| search.is_empty() || c.1.path.file_name().is_some_and(|n| n.to_string_lossy().to_lowercase().contains(&search)));
     clips.retain(|c| filter.is_none() || game_of(&c.1.path) == filter);
-    let missing: Vec<PathBuf> = app(|a| {
+    app(|a| {
         let chosen: Vec<PathBuf> =
             a.video.selected.iter().filter_map(|&i| a.video.clips.get(i)).map(|c| c.path.clone()).collect();
         a.video.clips = clips.into_iter().map(|c| c.1).collect();
         a.video.selected = (0..a.video.clips.len()).filter(|&i| chosen.contains(&a.video.clips[i].path)).collect();
-        let v = &mut a.video;
-        // shortcut: thumbnails for the newest 60 clips only; page them if libraries get bigger.
-        v.clips.iter().take(60).map(|c| c.path.clone()).filter(|p| !v.thumbs.contains_key(p)).collect()
+        // A file that had no picture may have one now, such as a recording that has ended.
+        a.video.thumbs.retain(|_, t| t.0.is_some());
     });
-    // Nobody sees them while the window is hidden, and a game may need the processor:
-    // the window asks again when it is opened.
-    let hidden = unsafe { IsWindowVisible(window()) == 0 || IsIconic(window()) != 0 };
-    app(|a| a.video.stale = hidden);
-    if hidden || missing.is_empty() {
+}
+
+/// Files waiting for a thumbnail, the next one last, and whether a thread is loading them.
+static WANTED: Mutex<(Vec<PathBuf>, bool)> = Mutex::new((Vec::new(), false));
+
+/// Load thumbnails off the UI thread. The newest request goes first: its cards are on screen now.
+fn load_thumbs(target: isize, missing: Vec<PathBuf>) {
+    let mut wanted = WANTED.lock().unwrap();
+    wanted.0.retain(|p| !missing.contains(p));
+    wanted.0.extend(missing.into_iter().rev());
+    if std::mem::replace(&mut wanted.1, true) {
         return;
     }
-    let cache = thumb_cache();
-    let missing: Vec<PathBuf> = app(|a| {
-        missing
-            .into_iter()
-            .filter(|p| {
-                // A kept thumbnail from an earlier run saves the decode.
-                if let Some((file, about)) = thumb_hash(p).and_then(|k| cache.get(&k).cloned())
-                    && let Ok(image) = crate::gfx::load(&file)
-                {
-                    a.video.thumbs.insert(p.clone(), (Some(image), about));
-                    return false;
-                }
-                a.video.thumbs.insert(p.clone(), (None, 0.0));
-                true
-            })
-            .collect()
+    drop(wanted);
+    std::thread::spawn(move || {
+        unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
+        let _ = media::startup();
+        let cache = thumb_cache();
+        loop {
+            let mut wanted = WANTED.lock().unwrap();
+            let Some(path) = wanted.0.pop() else {
+                wanted.1 = false;
+                return;
+            };
+            drop(wanted);
+            let (image, about) = make_thumb(&path, &cache);
+            post(target, Message::Thumbnail(path, image, about));
+        }
     });
-    if !missing.is_empty() {
-        let target = window() as isize;
-        std::thread::spawn(move || {
-            unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
-            let _ = media::startup();
-            for path in missing {
-                let video = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("mp4"));
-                let (image, about) = if video {
-                    let seconds = media::duration(&path).unwrap_or(0.0);
-                    (media::thumbnail(&path, (seconds / 2.0).min(1.0), THUMB.0, THUMB.1).ok(), seconds)
-                } else {
-                    // Screenshots keep their shape; the number is width * 100000 + height.
-                    match crate::gfx::load(&path) {
-                        Ok(full) => (Some(shrunk(&full)), full.w as f64 * 100_000.0 + full.ht as f64),
-                        Err(_) => (None, 0.0),
-                    }
-                };
-                post(target, Message::Thumbnail(path, image, about));
-            }
-        });
+}
+
+/// The picture for a card and the value under it, kept on disk so the next run skips the decode.
+fn make_thumb(path: &Path, cache: &HashMap<String, (PathBuf, f64)>) -> (Option<Bitmap>, f64) {
+    let key = thumb_hash(path);
+    if let Some((file, about)) = key.as_ref().and_then(|k| cache.get(k))
+        && let Ok(image) = crate::gfx::load(file)
+    {
+        return (Some(image), *about);
     }
+    let (image, about) = if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("mp4")) {
+        let seconds = media::duration(path).unwrap_or(0.0);
+        (media::thumbnail(path, (seconds / 2.0).min(1.0), THUMB.0, THUMB.1).ok(), seconds)
+    } else {
+        // Screenshots keep their shape; the number is width * 100000 + height.
+        match crate::gfx::load(path) {
+            Ok(full) => (Some(shrunk(&full)), full.w as f64 * 100_000.0 + full.ht as f64),
+            Err(_) => (None, 0.0),
+        }
+    };
+    if let (Some(image), Some(key)) = (&image, key) {
+        let dir = library::data_dir().join(THUMB_DIR);
+        let _ = std::fs::create_dir_all(&dir);
+        let _ = crate::gfx::save(image, &dir.join(format!("{key}-{about}.png")));
+    }
+    (image, about)
 }
 
 /// A thumbnail kept between runs, so a big library opens fast. The file name holds
@@ -810,6 +813,11 @@ fn chosen_all() -> Vec<(PathBuf, u64, f64)> {
             .map(|c| (c.path.clone(), c.bytes, a.video.thumbs.get(&c.path).map_or(0.0, |t| t.1)))
             .collect()
     })
+}
+
+/// A clip's length, read from the file when its card has not been on screen yet.
+fn length_of(path: &Path, known: f64) -> f64 {
+    if known > 0.0 { known } else { media::startup().and_then(|()| media::duration(path)).unwrap_or(0.0) }
 }
 
 /// The selected file, when exactly one is.
@@ -1054,7 +1062,7 @@ pub fn compress(level: usize) {
     let chosen = chosen_all();
     let jobs: VecDeque<_> = chosen
         .into_iter()
-        .filter(|&(_, bytes, seconds)| seconds > 0.0 && (level != 0 || bytes > DISCORD_BYTES))
+        .filter(|&(_, bytes, _)| level != 0 || bytes > DISCORD_BYTES)
         .map(|(path, bytes, seconds)| (path, level, seconds, bytes))
         .collect();
     if jobs.is_empty() {
@@ -1068,7 +1076,13 @@ pub fn compress(level: usize) {
 }
 
 fn next_job() {
-    let Some((path, level, seconds, _)) = app(|a| a.video.queue.pop_front()) else { return };
+    let (path, level, seconds) = loop {
+        let Some((path, level, known, _)) = app(|a| a.video.queue.pop_front()) else { return };
+        let seconds = length_of(&path, known);
+        if seconds > 0.0 {
+            break (path, level, seconds);
+        }
+    };
     let (tag, target) = [
         ("20MB", media::Target::Fit(DISCORD_BYTES)),
         ("compressed", media::Target::Quality(65, 4320)),
@@ -1123,7 +1137,8 @@ pub fn place_player() {
 
 /// The player view: watch the clip and choose what to keep.
 pub fn open_trim() {
-    let Some((path, _, length)) = selected() else { return };
+    let Some((path, _, known)) = selected() else { return };
+    let length = length_of(&path, known);
     if length <= 0.0 {
         return;
     }
@@ -1722,21 +1737,7 @@ pub fn handle(message: Message) {
             }
             crate::message(&text, MB_ICONWARNING);
         }
-        Message::Opened => {
-            if app(|a| a.video.stale) {
-                refresh();
-                crate::redraw_all();
-            }
-        }
         Message::Thumbnail(path, image, seconds) => {
-            // Keep it, so the next run skips the decode.
-            if let (Some(image), Some(key)) = (&image, thumb_hash(&path)) {
-                let file = library::data_dir().join(THUMB_DIR).join(format!("{key}-{seconds}.png"));
-                if let Some(dir) = file.parent() {
-                    let _ = std::fs::create_dir_all(dir);
-                }
-                let _ = crate::gfx::save(image, &file);
-            }
             app(|a| {
                 a.video.thumbs.insert(path, (image, seconds));
             })
@@ -1872,6 +1873,10 @@ fn clock(seconds: f64) -> String {
 }
 
 fn blit(dc: HDC, image: &Bitmap, r: RECT) {
+    if (r.right - r.left, r.bottom - r.top) == (image.w, image.ht) {
+        // The smooth resize is many times slower, even when there is nothing to resize.
+        return image.blit_to(dc, r.left, r.top, RECT { left: 0, top: 0, right: image.w, bottom: image.ht });
+    }
     image.draw(|src| unsafe {
         SetStretchBltMode(dc, HALFTONE);
         StretchBlt(dc, r.left, r.top, r.right - r.left, r.bottom - r.top, src, 0, 0, image.w, image.ht, SRCCOPY);
@@ -1976,6 +1981,7 @@ pub fn draw(a: &mut App, dc: HDC, area: RECT) {
         // Keep the scroll inside the content, above the status line.
         let rows_bottom = card_rect(area, a.video.clips.len() - 1, 0, dpi).bottom + px(16);
         a.video.scroll = a.video.scroll.clamp(0, (rows_bottom - (area.bottom - px(28))).max(0));
+        let mut missing = Vec::new();
         for (i, clip) in a.video.clips.iter().enumerate() {
             let r = card_rect(area, i, a.video.scroll, dpi);
             if r.bottom < area.top || r.top > area.bottom {
@@ -1987,6 +1993,9 @@ pub fn draw(a: &mut App, dc: HDC, area: RECT) {
             }
             let picture = RECT { bottom: r.top + px(THUMB.1), ..r };
             let thumb = a.video.thumbs.get(&clip.path);
+            if thumb.is_none() {
+                missing.push(clip.path.clone());
+            }
             if let Some((Some(image), _)) = thumb {
                 blit(dc, image, picture);
             } else {
@@ -2021,6 +2030,14 @@ pub fn draw(a: &mut App, dc: HDC, area: RECT) {
                 ui::rounded(dc, tag, px(3) as f32, 0xD0101010, None);
                 ui::glyph(dc, ui::glyph::STAR_FULL, tag, ui::STAR);
             }
+        }
+        // Only a painted window gets here, so a hidden one never takes the processor from a game.
+        if !missing.is_empty() && !a.main.is_null() {
+            if a.video.thumbs.len() > THUMBS_KEPT {
+                a.video.thumbs.clear(); // those on screen come back from the disk at once
+            }
+            a.video.thumbs.extend(missing.iter().map(|p| (p.clone(), (None, 0.0))));
+            load_thumbs(a.main as isize, missing);
         }
         if let Some((_, thumb, _)) = scroll_bar(area, a.video.clips.len(), a.video.scroll, dpi) {
             ui::rounded(dc, thumb, px(3) as f32, if a.video.grab.is_some() { ui::MUTED } else { ui::SCROLL }, None);
@@ -2283,6 +2300,40 @@ mod tests {
         assert!(drag_scroll(&mut a, area, WM_LBUTTONDOWN, 1, at(895, track.bottom - 1)));
         assert_eq!(a.video.scroll, max);
         assert!(!drag_scroll(&mut a, area, WM_LBUTTONDOWN, 1, at(300, 300)));
+    }
+
+    #[test]
+    fn the_last_card_asks_for_its_picture_once_in_view() {
+        use super::*;
+        crate::gfx::gdiplus_start();
+        let mut a = crate::new_app();
+        a.scale = 96;
+        a.main = unsafe {
+            CreateWindowExW(0, wide("STATIC").as_ptr(), null(), 0, 0, 0, 0, 0, HWND_MESSAGE, null_mut(), null_mut(), null())
+        };
+        assert!(!a.main.is_null());
+        // No such files, so nothing is decoded or kept on disk.
+        a.video.clips = (0..200).map(|i| Clip { path: format!("no-such-{i}.mp4").into(), bytes: 1, starred: false }).collect();
+        let last = a.video.clips[199].path.clone();
+        let area = RECT { left: 0, top: 0, right: 900, bottom: 600 };
+        let back = Bitmap::new(900, 600);
+        back.draw(|dc| draw(&mut a, dc, area));
+        assert!(a.video.thumbs.len() < 60 && !a.video.thumbs.contains_key(&last), "only cards in view");
+        a.video.scroll = i32::MAX;
+        back.draw(|dc| draw(&mut a, dc, area));
+        let asked = a.video.thumbs.len();
+        let (began, mut came) = (Instant::now(), Vec::new());
+        while came.len() < asked && began.elapsed().as_secs() < 20 {
+            let mut m = unsafe { std::mem::zeroed::<MSG>() };
+            if unsafe { PeekMessageW(&mut m, a.main, WM_VIDEO, WM_VIDEO, PM_REMOVE) } == 0 {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            } else if let Message::Thumbnail(path, ..) = *unsafe { Box::from_raw(m.lParam as *mut Message) } {
+                came.push(path);
+            }
+        }
+        assert!(came.contains(&last));
+        assert_eq!(came.len(), asked, "each card asks once");
+        unsafe { DestroyWindow(a.main) };
     }
 
     #[test]

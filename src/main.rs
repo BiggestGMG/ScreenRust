@@ -1808,10 +1808,6 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             }
             // Never keep swallowing keys once the user has switched away.
             WM_ACTIVATE if wp & 0xFFFF == 0 => cancel_recording(),
-            WM_ACTIVATE => {
-                video::opened(hwnd);
-                return DefWindowProcW(hwnd, msg, wp, lp); // it gives the window the keyboard
-            }
             WM_TIMER if wp == 1 => {
                 KillTimer(hwnd, wp);
                 overlay::start_capture();
