@@ -2,7 +2,7 @@
 use crate::gfx::{Bitmap, wide};
 use crate::record::{self, Command, Config, Event, Recorder};
 use crate::{App, app, gpu, hotkey, library, media, player::Player, popup, tray, ui};
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, atomic::Ordering::Relaxed};
 use std::{ptr::null, ptr::null_mut, time::Instant};
@@ -101,7 +101,7 @@ pub struct State {
     pub gallery: bool,                            // the grid shows screenshots
     pub band: Option<(POINT, POINT)>,             // the box being dragged
     press: Option<(POINT, Option<usize>, BTreeSet<usize>)>, // mouse down: where, card, selection before
-    queue: VecDeque<(PathBuf, usize, f64, u64)>,  // files still to compress
+    queue: VecDeque<(PathBuf, usize)>,            // files still to compress, and the level
     skipped: Vec<String>,                         // files of this batch that could not be read
     last_clip: Option<std::time::SystemTime>,     // newest replay clip (not manual recordings)
     age_shown: String,                            // the "last clip" text as last drawn
@@ -647,8 +647,15 @@ pub fn refresh() {
     clips.retain(|c| search.is_empty() || c.1.path.file_name().is_some_and(|n| n.to_string_lossy().to_lowercase().contains(&search)));
     clips.retain(|c| filter.is_none() || game_of(&c.1.path) == filter);
     app(|a| {
-        let chosen: Vec<PathBuf> =
+        let chosen: HashSet<PathBuf> =
             a.video.selected.iter().filter_map(|&i| a.video.clips.get(i)).map(|c| c.path.clone()).collect();
+        // A file replaced by another of the same name has another picture and length.
+        let sizes: HashMap<&Path, u64> = clips.iter().map(|c| (c.1.path.as_path(), c.1.bytes)).collect();
+        for old in &a.video.clips {
+            if sizes.get(old.path.as_path()) != Some(&old.bytes) {
+                a.video.thumbs.remove(&old.path);
+            }
+        }
         a.video.clips = clips.into_iter().map(|c| c.1).collect();
         a.video.selected = (0..a.video.clips.len()).filter(|&i| chosen.contains(&a.video.clips[i].path)).collect();
         // A file that had no picture may have one now, such as a recording that has ended.
@@ -821,25 +828,25 @@ pub fn pick(current: &BTreeSet<usize>, anchor: usize, i: usize, ctrl: bool, shif
     BTreeSet::from([i])
 }
 
-/// (path, bytes, seconds) of everything selected.
-fn chosen_all() -> Vec<(PathBuf, u64, f64)> {
+/// (path, bytes) of everything selected.
+fn chosen_all() -> Vec<(PathBuf, u64)> {
     app(|a| {
         a.video
             .selected
             .iter()
             .filter_map(|&i| a.video.clips.get(i))
-            .map(|c| (c.path.clone(), c.bytes, a.video.thumbs.get(&c.path).map_or(0.0, |t| t.1)))
+            .map(|c| (c.path.clone(), c.bytes))
             .collect()
     })
 }
 
-/// A clip's length, read from the file when its card has not been on screen yet.
-fn length_of(path: &Path, known: f64) -> f64 {
-    if known > 0.0 { known } else { media::startup().and_then(|()| media::duration(path)).unwrap_or(0.0) }
+/// A clip's length, 0 if it cannot be read. From the file: its card may be from before it changed.
+fn length_of(path: &Path) -> f64 {
+    media::startup().and_then(|()| media::duration(path)).unwrap_or(0.0)
 }
 
 /// The selected file, when exactly one is.
-fn selected() -> Option<(PathBuf, u64, f64)> {
+fn selected() -> Option<(PathBuf, u64)> {
     let mut all = chosen_all();
     (all.len() == 1).then(|| all.remove(0))
 }
@@ -1080,8 +1087,8 @@ pub fn compress(level: usize) {
     let chosen = chosen_all();
     let jobs: VecDeque<_> = chosen
         .into_iter()
-        .filter(|&(_, bytes, _)| level != 0 || bytes > DISCORD_BYTES)
-        .map(|(path, bytes, seconds)| (path, level, seconds, bytes))
+        .filter(|&(_, bytes)| level != 0 || bytes > DISCORD_BYTES)
+        .map(|(path, _)| (path, level))
         .collect();
     if jobs.is_empty() {
         if level == 0 {
@@ -1100,7 +1107,7 @@ fn skipped_text(names: &[String]) -> String {
 
 fn next_job() {
     let (path, level, seconds) = loop {
-        let Some((path, level, known, _)) = app(|a| a.video.queue.pop_front()) else {
+        let Some((path, level)) = app(|a| a.video.queue.pop_front()) else {
             // Told once, at the end, so a batch does not stop to wait for an answer.
             let skipped = app(|a| std::mem::take(&mut a.video.skipped));
             if !skipped.is_empty() {
@@ -1109,7 +1116,7 @@ fn next_job() {
             }
             return;
         };
-        let seconds = length_of(&path, known);
+        let seconds = length_of(&path);
         if seconds > 0.0 {
             break (path, level, seconds);
         }
@@ -1169,8 +1176,8 @@ pub fn place_player() {
 
 /// The player view: watch the clip and choose what to keep.
 pub fn open_trim() {
-    let Some((path, _, known)) = selected() else { return };
-    let length = length_of(&path, known);
+    let Some((path, _)) = selected() else { return };
+    let length = length_of(&path);
     if length <= 0.0 {
         crate::message("Could not play this clip: the file could not be read. It may be damaged or still recording.", MB_ICONWARNING);
         return;
@@ -1552,23 +1559,54 @@ fn make_gif(path: &Path, from: f64, to: f64, width: u32, fps: u32, out: &Path) -
     let total = (((to - from) * fps as f64).ceil() as usize).clamp(1, MAX_GIF_FRAMES);
     // Under another name until it is whole, so a failure leaves the old GIF alone.
     let part = out.with_extension("gif.part");
-    let result = (|| {
+    // Half of the processor, behind everything else that runs.
+    let workers = std::thread::available_parallelism().map_or(1, |n| n.get() / 2).clamp(1, 8);
+    let (jobs, todo) = std::sync::mpsc::sync_channel::<(usize, Vec<u8>, u16)>(workers);
+    let todo = Mutex::new(todo);
+    let result = std::thread::scope(|scope| {
+        let jobs = jobs; // dropped at the end of this block, which ends the workers
         let file = std::fs::File::create(&part).map_err(|e| e.to_string())?;
         let mut gif = crate::gif::Gif::new(std::io::BufWriter::new(file), w, h).map_err(|e| e.to_string())?;
-        let (mut shown, mut bgra) = (Vec::new(), Vec::new()); // the picture on screen, and the same in BGRA
-        let (mut count, mut failed) = (0, None);
+        let (done, blocks) = std::sync::mpsc::channel();
+        for _ in 0..workers {
+            let (done, todo, shape) = (done.clone(), &todo, gif.shape());
+            scope.spawn(move || {
+                unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
+                loop {
+                    let job = todo.lock().unwrap().recv();
+                    let Ok((n, bgra, delay)) = job else { return };
+                    if done.send((n, shape.encode(&bgra, delay))).is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+        drop(done);
+        let (mut early, mut written) = (HashMap::new(), 0); // blocks done before their turn
+        let mut store = |(n, block): (usize, Vec<u8>)| {
+            early.insert(n, block);
+            while let Some(block) = early.remove(&written) {
+                gif.add(&block)?;
+                written += 1;
+            }
+            std::io::Result::Ok(())
+        };
+        let mut shown = Vec::new(); // the picture on screen
+        let (mut count, mut sent, mut failed) = (0, 0, None);
         // Show the current picture until tick `until` of the GIF's clock, however long that is:
         // recordings skip frames while the screen is still.
         let mut show = |shown: &[u8], until: usize| {
             if until > count && !shown.is_empty() {
+                let mut bgra = Vec::new();
                 record::nv12_to_bgra(shown, size, (w, h), &mut bgra);
-                failed = failed.take().or(gif.frame(&bgra, crate::gif::delay(count, until, fps)).err());
-                count = until;
+                let _ = jobs.send((sent, bgra, crate::gif::delay(count, until, fps)));
+                (count, sent) = (until, sent + 1);
+                failed = failed.take().or(blocks.try_iter().try_for_each(&mut store).err());
             }
             count < total && failed.is_none()
         };
         let mut more = true;
-        let decoded = media::decode_nv12(path, size.0, size.1, |time, nv12| {
+        let decoded = media::decode_from(path, from, size.0, size.1, |time, nv12| {
             let ticks = (time as f64 / 10_000_000.0 - 0.001 - from) * fps as f64;
             more = show(&shown, (ticks.ceil().max(0.0) as usize).min(total));
             shown.clear();
@@ -1586,9 +1624,11 @@ fn make_gif(path: &Path, from: f64, to: f64, width: u32, fps: u32, out: &Path) -
         if count == 0 {
             return Err("No pictures in that part.".into());
         }
+        drop(jobs);
+        blocks.iter().try_for_each(&mut store).map_err(|e| e.to_string())?;
         gif.finish().map_err(|e| e.to_string())?;
         std::fs::rename(&part, out).map_err(|e| e.to_string())
-    })();
+    });
     if result.is_err() {
         let _ = std::fs::remove_file(&part);
     }

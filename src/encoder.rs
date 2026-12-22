@@ -24,7 +24,7 @@ pub enum Codec {
 }
 
 impl Codec {
-    fn subtype(self) -> GUID {
+    pub fn subtype(self) -> GUID {
         match self {
             Codec::H264 => MFVideoFormat_H264,
             Codec::Hevc => MFVideoFormat_HEVC,
@@ -179,6 +179,23 @@ impl Video {
         );
         let activate = found.first().ok_or_else(windows::core::Error::empty)?;
         Self::configure(unsafe { activate.ActivateObject()? }, None, false, f, codec)
+    }
+
+    /// An encoder for work on files, fed from system memory: on the card or on the processor.
+    pub fn for_files(f: Format, codec: Codec, card: bool) -> Result<Video> {
+        if !card {
+            return Self::new(None, f, codec);
+        }
+        let found = transforms(
+            MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_HARDWARE, MFMediaType_Video, Some(MFVideoFormat_NV12),
+            codec.subtype(),
+        );
+        for activate in found {
+            if let Ok(video) = unsafe { activate.ActivateObject() }.and_then(|t| Self::configure(t, None, true, f, codec)) {
+                return Ok(video);
+            }
+        }
+        Err(windows::core::Error::empty())
     }
 
     fn configure(transform: IMFTransform, manager: Option<&IMFDXGIDeviceManager>, hardware: bool, f: Format, codec: Codec) -> Result<Video> {

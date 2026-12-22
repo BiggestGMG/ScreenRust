@@ -49,11 +49,42 @@ impl<W: Write> Gif<W> {
         Ok(Gif { out, width, height })
     }
 
-    /// Add a picture of packed BGRA (`width * height * 4` bytes), shown for `delay_cs`
-    /// hundredths of a second. A picture of another size is skipped.
+    /// Encode and add a picture.
+    #[cfg(test)]
     pub fn frame(&mut self, bgra: &[u8], delay_cs: u16) -> Result<()> {
+        let block = self.shape().encode(bgra, delay_cs);
+        self.add(&block)
+    }
+
+    /// The part that encodes pictures, which other threads can use.
+    pub fn shape(&self) -> Shape {
+        Shape { width: self.width, height: self.height }
+    }
+
+    /// Write a picture that `Shape::encode` made. They play in the order they are added.
+    pub fn add(&mut self, block: &[u8]) -> Result<()> {
+        self.out.write_all(block)
+    }
+
+    pub fn finish(mut self) -> Result<()> {
+        self.out.write_all(&[0x3B])?;
+        self.out.flush()
+    }
+}
+
+/// The size of a GIF's pictures. Each picture has its own colours, so they can be made side by side.
+#[derive(Clone, Copy)]
+pub struct Shape {
+    width: u16,
+    height: u16,
+}
+
+impl Shape {
+    /// Encode a picture of packed BGRA (`width * height * 4` bytes), shown for `delay_cs`
+    /// hundredths of a second. A picture of another size gives nothing.
+    pub fn encode(self, bgra: &[u8], delay_cs: u16) -> Vec<u8> {
         if bgra.is_empty() || bgra.len() != self.width as usize * self.height as usize * 4 {
-            return Ok(());
+            return Vec::new();
         }
         let colors = quantize(bgra, 256);
         let table = colors.len().max(2).next_power_of_two();
@@ -77,17 +108,12 @@ impl<W: Write> Gif<W> {
             head.extend_from_slice(&colors.get(i).copied().unwrap_or([0, 0, 0]));
         }
         head.push(min);
-        self.out.write_all(&head)?;
         for chunk in data.chunks(255) {
-            self.out.write_all(&[chunk.len() as u8])?;
-            self.out.write_all(chunk)?;
+            head.push(chunk.len() as u8);
+            head.extend_from_slice(chunk);
         }
-        self.out.write_all(&[0x00])
-    }
-
-    pub fn finish(mut self) -> Result<()> {
-        self.out.write_all(&[0x3B])?;
-        self.out.flush()
+        head.push(0x00);
+        head
     }
 }
 

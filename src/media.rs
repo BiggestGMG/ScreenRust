@@ -1,5 +1,5 @@
 //! MP4 files through Windows Media Foundation: encode, stitch, trim, shrink, thumbnails.
-use crate::{gfx::Bitmap, gfx::wide, record::{RATE, to_nv12}};
+use crate::{encoder::{Codec, Packet, Video}, gfx::Bitmap, gfx::wide, record::{RATE, to_nv12}};
 use std::path::{Path, PathBuf};
 use windows::{
     Win32::Media::MediaFoundation::*,
@@ -297,11 +297,21 @@ fn pack(buffer: &IMFMediaBuffer, w: usize, h: usize, packed: &mut Vec<u8>) -> Re
 ///
 /// Exact clips begin with up to a second of pictures that pass in a moment (see `record::hurry`).
 /// Only the last of such a run is given, at the time the run began.
-pub fn decode_nv12(path: &Path, width: u32, height: u32, mut frame: impl FnMut(i64, &[u8]) -> Result<()>) -> Result<()> {
+pub fn decode_nv12(path: &Path, width: u32, height: u32, frame: impl FnMut(i64, &[u8]) -> Result<()>) -> Result<()> {
+    decode_from(path, 0.0, width, height, frame)
+}
+
+/// As `decode_nv12`, from the keyframe before `from` seconds on.
+pub fn decode_from(
+    path: &Path, from: f64, width: u32, height: u32, mut frame: impl FnMut(i64, &[u8]) -> Result<()>,
+) -> Result<()> {
     let source = reader(path, false)?;
     unsafe {
         let wanted = media_type(&MFMediaType_Video, &MFVideoFormat_NV12)?;
         source.SetCurrentMediaType(VIDEO, None, &wanted)?;
+    }
+    if from > 0.0 {
+        seek(&source, from)?;
     }
     let (w, h) = (width as usize, height as usize);
     let mut packed = vec![0u8; w * h * 3 / 2];
@@ -576,8 +586,17 @@ fn draw_caption(bgra: &mut [u8], width: u32, height: u32, text: &str, place: usi
 /// Re-encode the `ranges` of `input` into `out`, drawing captions on the picture.
 /// A caption is (text, from, to, place), in input seconds, with place 0 top / 1 middle / 2 bottom.
 pub fn export_captions(
-    input: &Path, out: &Path, ranges: &[(f64, f64)], captions: &[(String, f64, f64, usize)], sound: bool,
+    input: &Path, out: &Path, ranges: &[(f64, f64)], captions: &[Words], sound: bool,
 ) -> Result<()> {
+    match splice(input, out, ranges, captions, sound) {
+        Ok(()) => return Ok(()),
+        Err(_) => drop(std::fs::remove_file(out)), // given up halfway
+    }
+    caption_all(input, out, ranges, captions, sound)
+}
+
+/// As `export_captions`, but every picture is encoded.
+pub fn caption_all(input: &Path, out: &Path, ranges: &[(f64, f64)], captions: &[Words], sound: bool) -> Result<()> {
     let (width, height, fps, bitrate) = unsafe {
         let source = reader(input, false)?;
         let native = source.GetNativeMediaType(VIDEO, 0)?;
@@ -640,44 +659,27 @@ pub fn export_captions(
             unsafe { writer.sink.NotifyEndOfSegment(audio)? }; // it may be shorter than the picture
         }
     }
-    // The band hides what is behind it, so each caption is drawn once and laid over its pictures.
-    let (w, h) = (width as usize, height as usize);
-    let drawn: Vec<(std::ops::Range<usize>, Vec<u8>)> = captions
-        .iter()
-        .map(|(text, _, _, place)| {
-            let (mut bgra, mut nv12) = (vec![0; w * h * 4], Vec::new());
-            let rows = draw_caption(&mut bgra, width, height, text, *place);
-            to_nv12(&bgra, (width, height), (width, height), &mut nv12);
-            (rows, nv12)
-        })
-        .collect();
+    let bands = Bands::new(captions, width, height);
     let mut frame = Vec::new();
     let mut write = |t: f64, picture: &[u8]| {
         let Some(at) = placed(t) else { return Ok(()) };
         frame.clear();
         frame.extend_from_slice(picture);
-        for ((_, from, to, _), (rows, band)) in captions.iter().zip(&drawn) {
-            if *from <= t && t < *to {
-                for y in rows.clone() {
-                    frame[y * w..][..w].copy_from_slice(&band[y * w..][..w]);
-                    if y % 2 == 0 {
-                        let color = w * h + y / 2 * w; // the colour rows follow all the brightness rows
-                        frame[color..][..w].copy_from_slice(&band[color..][..w]);
-                    }
-                }
-            }
-        }
+        bands.lay(t, &mut frame);
         catch_up(&writer);
         // Recordings skip frames while the screen is still, so counting frames would lose time.
         writer.video_at(&frame, (at * SECOND as f64) as i64)
     };
+    // Where a picture that is up has to be shown again: a range starts there, or a caption comes or goes.
+    let mut moments: Vec<f64> = ranges.iter().map(|r| r.0).chain(captions.iter().flat_map(|c| [c.1, c.2])).collect();
+    moments.sort_by(f64::total_cmp);
+    moments.dedup_by(|b, a| *b - *a < 0.001);
     let mut shown: Option<(f64, Vec<u8>)> = None; // the last picture, and since when
     decode_nv12(input, width, height, |time, picture| {
         let t = time as f64 / SECOND as f64;
         if let Some((since, before)) = &shown {
-            // A range that starts while a picture is up starts with that picture.
-            for (from, _) in ranges.iter().filter(|(from, _)| since < from && *from < t - 0.001) {
-                write(*from, before)?;
+            for moment in moments.iter().filter(|m| **m > since + 0.001 && **m < t - 0.001) {
+                write(*moment, before)?;
             }
         }
         write(t, picture)?;
@@ -688,8 +690,8 @@ pub fn export_captions(
         Ok(())
     })?;
     if let Some((since, before)) = &shown {
-        for (from, _) in ranges.iter().filter(|(from, _)| since < from) {
-            write(*from, before)?;
+        for moment in moments.iter().filter(|m| **m > since + 0.001) {
+            write(*moment, before)?;
         }
     }
     writer.finish()
@@ -703,9 +705,9 @@ pub fn export(input: &Path, out: &Path, from: f64, to: f64, target: Target, soun
 
 /// Re-encode several pieces of a clip, one after the other, into one file. `sound` false drops the sound.
 pub fn export_ranges(input: &Path, out: &Path, ranges: &[(f64, f64)], target: Target, sound: bool) -> Result<()> {
-    // A trim that begins on a keyframe keeps the pictures as they are: nothing is lost, and it takes a moment.
+    // A trim keeps most pictures as they are: nothing is lost, and it takes a moment.
     if target == Target::Same {
-        match copy_ranges(input, out, ranges, sound) {
+        match splice(input, out, ranges, &[], sound) {
             Ok(()) => return Ok(()),
             Err(_) => drop(std::fs::remove_file(out)), // a copy that was given up halfway
         }
@@ -725,100 +727,348 @@ fn wait_for_disk(sink: &IMFSinkWriter, stream: u32) {
     }
 }
 
-/// The time of the picture on screen at `start`, if a copy can begin with it: it has to be a
-/// keyframe, because any other needs the pictures before it, and those were cut out.
-fn clean_start(source: &IMFSourceReader, video: u32, start: i64) -> Result<i64> {
-    const CLOSE: i64 = SECOND / 1000; // files round their times
-    let mut first = None;
-    unsafe {
-        source.SetStreamSelection(ANY_STREAM, false)?;
-        source.SetStreamSelection(video, true)?;
+/// A caption: its words, from and to when (seconds in the source), and where (see `draw_caption`).
+type Words = (String, f64, f64, usize);
+
+/// Captions as they look on a picture: the rows of each band, and an NV12 picture that has it.
+/// The band hides what is behind it, so it is drawn once and laid over its pictures.
+struct Bands<'a> {
+    size: (usize, usize),
+    drawn: Vec<(&'a Words, std::ops::Range<usize>, Vec<u8>)>,
+}
+
+impl Bands<'_> {
+    fn new(captions: &[Words], width: u32, height: u32) -> Bands<'_> {
+        let draw = |caption| {
+            let (text, _, _, place): &Words = caption;
+            let (mut bgra, mut nv12) = (vec![0; width as usize * height as usize * 4], Vec::new());
+            let rows = draw_caption(&mut bgra, width, height, text, *place);
+            to_nv12(&bgra, (width, height), (width, height), &mut nv12);
+            (caption, rows, nv12)
+        };
+        Bands { size: (width as usize, height as usize), drawn: captions.iter().map(draw).collect() }
     }
-    seek(source, start as f64 / SECOND as f64)?;
-    loop {
-        let r = read(source, video)?;
-        if r.flags & END != 0 || r.sample.is_some() && r.time > start + CLOSE {
-            return first.ok_or_else(windows::core::Error::empty);
-        }
-        if let Some(sample) = r.sample {
-            let key = unsafe { sample.GetUINT32(&MFSampleExtension_CleanPoint) }.unwrap_or(0) != 0;
-            first = key.then_some(r.time);
+
+    /// Lay the captions of the moment `t` over a picture.
+    fn lay(&self, t: f64, picture: &mut [u8]) {
+        let (w, h) = self.size;
+        for ((_, from, to, _), rows, band) in &self.drawn {
+            if *from <= t && t < *to {
+                for y in rows.clone() {
+                    picture[y * w..][..w].copy_from_slice(&band[y * w..][..w]);
+                    if y % 2 == 0 {
+                        let color = w * h + y / 2 * w; // the colour rows follow all the brightness rows
+                        picture[color..][..w].copy_from_slice(&band[color..][..w]);
+                    }
+                }
+            }
         }
     }
 }
 
-/// Copy several pieces of a clip into one file without re-encoding. Nothing that was cut out may
-/// stay in the file, not even unseen, so this fails, before it writes anything, unless every piece
-/// begins on a keyframe. It also fails on files that hide pictures or store them out of order.
-pub fn copy_ranges(input: &Path, out: &Path, ranges: &[(f64, f64)], sound: bool) -> Result<()> {
+/// Part of a clip, from a keyframe to the next that starts a part of the other kind.
+struct Part {
+    from: i64,
+    until: i64,
+    copied: bool,
+    shown: Vec<(i64, i64)>, // the pictures it needs: their time in the source, and since when they show
+}
+
+/// Split `start..end` at keyframes into parts that can be copied and parts that must be encoded.
+/// `pictures` are the times in the source from the keyframe before `start` on, and which are keyframes.
+/// Nothing that was cut out may stay in the file, not even unseen, so a part is only copied if every
+/// picture it needs is one to show. `busy` tells whether something is drawn between two moments.
+fn parts(pictures: &[(i64, bool)], start: i64, end: i64, busy: impl Fn(i64, i64) -> bool) -> Vec<Part> {
+    const CLOSE: i64 = SECOND / 1000; // files round their times
+    let mut all: Vec<Part> = Vec::new();
+    let mut at = 0;
+    while at < pictures.len() {
+        let next = (at + 1..pictures.len()).find(|&i| pictures[i].1).unwrap_or(pictures.len());
+        let after = pictures.get(next).map_or(i64::MAX, |p| p.0);
+        let group = &pictures[at..next];
+        at = next;
+        if after <= start + CLOSE || group[0].0 >= end {
+            continue;
+        }
+        let mut shown = Vec::new();
+        let mut since = None; // when the run of pictures too close together to be seen began
+        let mut hidden = false;
+        for (i, &(time, _)) in group.iter().enumerate().take_while(|p| p.1.0 < end) {
+            let gone = group.get(i + 1).map_or(after, |p| p.0).min(end);
+            let began = since.take().unwrap_or(time);
+            if gone - time < PASSING && gone < end {
+                (since, hidden) = (Some(began), true);
+            } else if gone <= start + CLOSE {
+                hidden = true; // before the cut
+            } else {
+                shown.push((time, began.max(start)));
+            }
+        }
+        let (from, until) = (group[0].0.max(start), after.min(end));
+        let copied = !hidden && !busy(from, until);
+        match all.last_mut() {
+            Some(last) if last.copied == copied => {
+                last.until = until;
+                last.shown.extend(shown);
+            }
+            _ => all.push(Part { from, until, copied, shown }),
+        }
+    }
+    all
+}
+
+/// The units of a stream header, whichever way they are marked off.
+fn header(kind: &IMFMediaType) -> Vec<Vec<u8>> {
+    let mut bytes = vec![0; unsafe { kind.GetBlobSize(&MF_MT_MPEG_SEQUENCE_HEADER) }.unwrap_or(0) as usize];
+    if bytes.is_empty() || unsafe { kind.GetBlob(&MF_MT_MPEG_SEQUENCE_HEADER, &mut bytes, None) }.is_err() {
+        return Vec::new();
+    }
+    let mut units: Vec<Vec<u8>> = vec![Vec::new()];
+    for byte in bytes {
+        let unit = units.last_mut().unwrap();
+        unit.push(byte);
+        if unit.ends_with(&[0, 0, 1]) {
+            unit.truncate(unit.len() - 3);
+            units.push(Vec::new());
+        }
+    }
+    for unit in &mut units {
+        while unit.last() == Some(&0) {
+            unit.pop();
+        }
+    }
+    units.retain(|u| !u.is_empty());
+    units
+}
+
+/// The settings with which this PC's encoder makes pictures that fit in with those of a file:
+/// the stream header, which a file holds once for all of them, has to be the same to the last bit.
+fn matching(kind: &IMFMediaType, pictures: &[(i64, bool)]) -> Result<(Format, Codec, bool)> {
     let no = windows::core::Error::empty;
+    let (wanted, subtype) = (header(kind), unsafe { kind.GetGUID(&MF_MT_SUBTYPE)? });
+    let codec = [Codec::H264, Codec::Hevc, Codec::Av1].into_iter().find(|c| c.subtype() == subtype).ok_or_else(no)?;
+    if wanted.is_empty() {
+        return Err(no());
+    }
+    let size = unsafe { kind.GetUINT64(&MF_MT_FRAME_SIZE)? };
+    let (width, height) = ((size >> 32) as u32, size as u32);
+    let average = unsafe { kind.GetUINT32(&MF_MT_AVG_BITRATE) }.unwrap_or(4_000_000);
+    // The file's frame rate is an average. The one it was recorded at is the usual gap.
+    let mut rates: Vec<(usize, u32)> = Vec::new();
+    for gap in pictures.windows(2).map(|p| p[1].0 - p[0].0).filter(|&gap| gap >= PASSING) {
+        let fps = ((SECOND + gap / 2) / gap).max(1) as u32;
+        match rates.iter_mut().find(|r| r.1 == fps) {
+            Some(rate) => rate.0 += 1,
+            None => rates.push((1, fps)),
+        }
+    }
+    rates.sort_unstable_by(|a, b| b.cmp(a));
+    // A still screen does not tell; most recordings are one of these.
+    let mut likely: Vec<u32> = rates.iter().take(2).map(|r| r.1).chain([60, 30]).collect();
+    likely.dedup();
+    let mut other = None; // an encoder that makes another kind of stream at any rate
+    for (card, fps) in [true, false].into_iter().flat_map(|card| likely.iter().map(move |&fps| (card, fps))) {
+        if other == Some(card) {
+            continue;
+        }
+        // More than the file's own rate: these pictures are encoded a second time.
+        let format = Format { width, height, fps, bitrate: average.saturating_mul(3) / 2 };
+        let Ok(mut trial) = Video::for_files(format, codec, card) else { continue };
+        let grey = vec![128; (width * height * 3 / 2) as usize];
+        let mut packets = Vec::new();
+        trial.encode(sample(&grey, 0, SECOND / fps as i64)?, true, &mut packets)?;
+        trial.drain(&mut packets)?;
+        let made = header(&trial.output_type()?);
+        if made == wanted {
+            return Ok((format, codec, card));
+        }
+        // The first bytes name the unit and the profile, the last unit has no rate in it.
+        if made.len() != wanted.len() || made[0].get(..3) != wanted[0].get(..3) || made.last() != wanted.last() {
+            other = Some(card);
+        }
+    }
+    Err(no())
+}
+
+/// Write pieces of a clip into one file, and encode only what has to be: the pictures between a cut
+/// and the next keyframe, and those under a caption. The rest is copied as it is.
+/// Fails on files this cannot be done with; the caller encodes those as a whole.
+pub fn splice(input: &Path, out: &Path, ranges: &[(f64, f64)], captions: &[Words], sound: bool) -> Result<()> {
+    let no = windows::core::Error::empty;
+    let ticks = |seconds: f64| (seconds * SECOND as f64) as i64;
+    let seconds = |time: i64| time as f64 / SECOND as f64;
     let source = reader(input, false)?;
     let video_at = first_stream(&source, &MFMediaType_Video).ok_or_else(no)?;
     let audio_at = first_stream(&source, &MFMediaType_Audio).filter(|_| sound);
-    let ticks = |seconds: f64| (seconds * SECOND as f64) as i64;
-    let firsts = ranges.iter().map(|r| clean_start(&source, video_at, ticks(r.0))).collect::<Result<Vec<i64>>>()?;
+    let only = |reader: &IMFSourceReader, stream: u32, from: i64| unsafe {
+        reader.SetStreamSelection(ANY_STREAM, false)?;
+        reader.SetStreamSelection(stream, true)?;
+        seek(reader, seconds(from))
+    };
+
+    // Look before writing: what is where, and can this PC make the missing pictures?
+    let mut plan = Vec::new();
+    let mut every = Vec::new();
+    for &(from, to) in ranges {
+        let (start, end) = (ticks(from), ticks(to));
+        only(&source, video_at, start)?;
+        let mut pictures: Vec<(i64, bool)> = Vec::new();
+        loop {
+            let r = read(&source, video_at)?;
+            if let Some(s) = r.sample {
+                if pictures.last().is_some_and(|p| r.time <= p.0) {
+                    return Err(no()); // stored out of order
+                }
+                let key = unsafe { s.GetUINT32(&MFSampleExtension_CleanPoint) }.unwrap_or(0) != 0;
+                pictures.push((r.time, key));
+            }
+            if r.flags & END != 0 || r.time >= end && pictures.last().is_some_and(|p| p.1) {
+                break;
+            }
+        }
+        if pictures.first().is_none_or(|p| !p.1 || p.0 > start) {
+            return Err(no());
+        }
+        let busy = |from, until| captions.iter().any(|c| ticks(c.1) < until && ticks(c.2) > from);
+        let mut parts = parts(&pictures, start, end, busy);
+        // A picture can stay up for a second or more: show it again where a caption comes or goes.
+        for moment in captions.iter().flat_map(|c| [ticks(c.1), ticks(c.2)]) {
+            for part in parts.iter_mut().filter(|p| !p.copied && moment > p.from && moment < p.until) {
+                let i = part.shown.partition_point(|p| p.1 <= moment);
+                if i > 0 && moment - part.shown[i - 1].1 >= PASSING && part.shown.get(i).is_none_or(|p| p.1 - moment >= PASSING) {
+                    part.shown.insert(i, (part.shown[i - 1].0, moment));
+                }
+            }
+        }
+        plan.push((start, end, parts));
+        every.extend(pictures);
+    }
+    let length = |copied: bool| -> i64 {
+        plan.iter().flat_map(|p| &p.2).filter(|p| p.copied == copied).map(|p| p.until - p.from).sum()
+    };
+    let kind = unsafe { source.GetNativeMediaType(video_at, 0)? };
+    let made = match length(false) {
+        0 => None,
+        // Mostly new pictures: then one encoder for all of them does it as fast.
+        long if long > length(true) => return Err(no()),
+        _ => Some(matching(&kind, &every)?),
+    };
+    let size = unsafe { kind.GetUINT64(&MF_MT_FRAME_SIZE)? };
+    let bands = Bands::new(captions, (size >> 32) as u32, size as u32);
+
     unsafe {
-        let kind = source.GetNativeMediaType(video_at, 0)?;
         let sink = sink(out, false, true)?;
         let v = sink.AddStream(&kind)?;
         sink.SetInputMediaType(v, &kind, None)?;
-        let a = match audio_at {
+        let track = match audio_at {
             Some(at) => {
                 let kind = source.GetNativeMediaType(at, 0)?;
                 let index = sink.AddStream(&kind)?;
                 sink.SetInputMediaType(index, &kind, None)?;
-                Some(index)
+                Some((reader(input, false)?, at, index))
             }
             None => None,
         };
         sink.BeginWriting()?;
+        let put = |s: &IMFSample, time: i64, until: i64| -> Result<()> {
+            s.SetSampleTime(time)?;
+            s.SetSampleDuration((until - time).max(1))?;
+            let _ = s.DeleteItem(&MFSampleExtension_DecodeTimestamp); // the same time, once in order
+            wait_for_disk(&sink, v);
+            sink.WriteSample(v, s)
+        };
         let mut offset = 0i64; // where the next piece begins in the new file
-        for (&(from, to), first) in ranges.iter().zip(firsts) {
-            let (start, end) = (ticks(from), ticks(to));
-            source.SetStreamSelection(ANY_STREAM, false)?;
-            for at in [Some(video_at), audio_at].into_iter().flatten() {
-                source.SetStreamSelection(at, true)?;
+        for (start, end, parts) in plan {
+            if let Some((sounds, at, _)) = &track {
+                only(sounds, *at, start)?;
             }
-            seek(&source, from)?;
-            let mut held: Option<(IMFSample, i64)> = None; // its length is known when the next one arrives
-            let (mut last, mut open) = (None, 1 + a.is_some() as usize);
-            while open > 0 {
-                let r = read(&source, ANY)?;
-                let picture = r.stream == video_at;
-                let over = r.flags & END != 0 || r.time >= end;
-                if picture && (over || r.sample.is_some() && r.time >= first) {
-                    // Too close to be seen, as before the start of an exact replay clip, or out of order.
-                    if !over && last.replace(r.time).is_some_and(|before| r.time - before < PASSING) {
-                        return Err(no());
+            let mut quiet = track.is_none();
+            for part in parts {
+                // The sound of this part goes first: the file writer lines the two up.
+                while let (false, Some((sounds, at, index))) = (quiet, &track) {
+                    let r = read(sounds, *at)?;
+                    if let Some(s) = &r.sample
+                        && r.time >= start
+                        && r.time + s.GetSampleDuration().unwrap_or(0) <= end // a block that runs on holds sound that was cut out
+                    {
+                        s.SetSampleTime(offset + r.time - start)?;
+                        let _ = s.DeleteItem(&MFSampleExtension_DecodeTimestamp); // the old time, and the sink believes it
+                        sink.WriteSample(*index, s)?;
                     }
-                    let time = offset + (r.time - start).max(0);
-                    let next = r.sample.filter(|_| !over).map(|s| (s, time));
-                    if let Some((s, since)) = std::mem::replace(&mut held, next) {
-                        let until = if over { offset + end - start } else { time };
-                        s.SetSampleTime(since)?;
-                        s.SetSampleDuration((until - since).max(1))?;
-                        let _ = s.DeleteItem(&MFSampleExtension_DecodeTimestamp); // the same time, once in order
-                        wait_for_disk(&sink, v);
-                        sink.WriteSample(v, &s)?;
+                    if r.flags & END != 0 {
+                        quiet = true;
+                        sink.NotifyEndOfSegment(*index)?;
                     }
-                } else if !over
-                    && !picture
-                    && r.time >= start
-                    && let (Some(s), Some(a)) = (&r.sample, a)
-                    && r.time + s.GetSampleDuration().unwrap_or(0) <= end // a block that runs on holds sound that was cut out
-                {
-                    s.SetSampleTime(offset + r.time - start)?;
-                    let _ = s.DeleteItem(&MFSampleExtension_DecodeTimestamp); // the old time, and the sink believes it
-                    sink.WriteSample(a, s)?;
+                    if r.time >= part.until {
+                        break;
+                    }
                 }
-                if over {
-                    open -= 1;
-                    // As in `transcode`: a stream that has ended stays on, and the writer is told.
-                    if r.flags & END == 0 {
-                        source.SetStreamSelection(r.stream, false)?;
-                    } else if let (false, Some(a)) = (picture, a) {
-                        sink.NotifyEndOfSegment(a)?;
+                let moved = |time: i64| offset + time - start;
+                let ends = |i: usize| moved(part.shown.get(i + 1).map_or(part.until, |p| p.1));
+                let mut next = 0; // of the pictures to show
+                if part.copied {
+                    only(&source, video_at, part.shown.first().ok_or_else(no)?.0)?;
+                    while next < part.shown.len() {
+                        let r = read(&source, video_at)?;
+                        if let Some(s) = r.sample
+                            && r.time == part.shown[next].0
+                        {
+                            put(&s, moved(part.shown[next].1), ends(next))?;
+                            next += 1;
+                        }
+                        if r.flags & END != 0 && next < part.shown.len() {
+                            return Err(no());
+                        }
                     }
+                    continue;
+                }
+                let (format, codec, card) = made.ok_or_else(no)?;
+                let (width, height) = (format.width as usize, format.height as usize);
+                let mut encoder = Video::for_files(format, codec, card)?;
+                let decoder = reader(input, false)?;
+                decoder.SetCurrentMediaType(video_at, None, &media_type(&MFMediaType_Video, &MFVideoFormat_NV12)?)?;
+                only(&decoder, video_at, part.from)?;
+                let (mut packets, mut written, mut picture) = (Vec::new(), 0, Vec::new());
+                let mut write = |packets: &mut Vec<Packet>| -> Result<()> {
+                    for p in packets.drain(..) {
+                        let s = sample(&p.data, 0, 0)?;
+                        if p.key {
+                            s.SetUINT32(&MFSampleExtension_CleanPoint, 1)?;
+                        }
+                        put(&s, p.time, ends(written))?;
+                        written += 1;
+                    }
+                    Ok(())
+                };
+                while next < part.shown.len() {
+                    let r = read(&decoder, video_at)?;
+                    let Some(s) = r.sample else {
+                        if r.flags & END != 0 {
+                            return Err(no());
+                        }
+                        continue;
+                    };
+                    while part.shown.get(next).is_some_and(|p| p.0 == r.time) {
+                        let time = part.shown[next].1;
+                        pack(&s.GetBufferByIndex(0)?, width, height, &mut picture)?;
+                        bands.lay(seconds(time), &mut picture);
+                        let began = std::time::Instant::now();
+                        while !encoder.ready() {
+                            encoder.poll(&mut packets)?;
+                            windows_sys::Win32::System::Threading::Sleep(1);
+                            if began.elapsed().as_secs() > 10 {
+                                return Err(no()); // the card stopped answering
+                            }
+                        }
+                        encoder.encode(sample(&picture, moved(time), SECOND / format.fps as i64)?, next == 0, &mut packets)?;
+                        write(&mut packets)?;
+                        next += 1;
+                    }
+                }
+                encoder.drain(&mut packets)?;
+                write(&mut packets)?;
+                if written != part.shown.len() {
+                    return Err(no());
                 }
             }
             offset += end - start;
@@ -1245,7 +1495,7 @@ mod decode_tests {
             writer.audio(&[500; 3200], i * 1600).unwrap();
         }
         writer.finish().unwrap();
-        if copy_ranges(&a, &b, &[(0.0, 1.5)], true).is_ok() {
+        if splice(&a, &b, &[(0.0, 1.5)], &[], true).is_ok() {
             let source = reader(&b, false).unwrap();
             let at = first_stream(&source, &MFMediaType_Audio).unwrap();
             let (mut blocks, mut end) = (0, 0);

@@ -791,30 +791,58 @@ mod tests {
         let times: Vec<i64> = (0..90).map(|i| i * SECOND / 30).collect();
         let clip = numbered("trim", &times, 3 * SECOND, |i| i % 30 == 0);
         let out = clip.with_extension("cut.mp4");
-        // Between keyframes: no copy, and nothing left behind.
-        for ranges in [&[(0.5, 2.0)][..], &[(1.0, 1.5), (2.2, 2.8)]] {
-            assert!(media::copy_ranges(&clip, &out, ranges, true).is_err() && !out.exists(), "{ranges:?}");
-        }
+        // Mostly new pictures: refused before anything is written, and encoded as a whole.
+        assert!(media::splice(&clip, &out, &[(0.5, 1.2)], &[], true).is_err() && !out.exists());
         let check = |ranges: &[(f64, f64)]| {
             let (stored, seen) = (media::stored_pictures(&out), shown(&out));
             let wanted: Vec<i64> =
                 ranges.iter().flat_map(|r| (r.0 * 30.0).round() as i64..(r.1 * 30.0).round() as i64).collect();
             assert_eq!((stored.len(), seen.len()), (wanted.len(), wanted.len()), "{ranges:?} {seen:?}");
             for (i, (&(time, picture), &want)) in seen.iter().zip(&wanted).enumerate() {
-                assert!((time - i as i64 * 1000 / 30).abs() <= 2 && (picture - want).abs() <= 1, "{ranges:?} {i}: {seen:?}");
+                assert!((time - i as i64 * 1000 / 30).abs() <= 2 && (picture - want).abs() <= 3 && picture >= wanted[0] - 1, "{ranges:?} {i}: {seen:?}");
             }
             let length = media::duration(&out).unwrap();
             assert!((length - wanted.len() as f64 / 30.0).abs() < 0.05, "{ranges:?}: {length}");
             std::fs::remove_file(&out).unwrap();
         };
         // Encoded instead, which merges pictures this alike: every one stored is seen, and none is older.
-        media::export_ranges(&clip, &out, &[(0.5, 2.0)], media::Target::Same, true).unwrap();
+        media::export_ranges(&clip, &out, &[(0.5, 1.2)], media::Target::Same, true).unwrap();
         assert_eq!(media::stored_pictures(&out).len(), shown(&out).len());
-        assert!(shown(&out).iter().all(|p| (14..=60).contains(&p.1)), "{:?}", shown(&out));
+        assert!(shown(&out).iter().all(|p| (14..=36).contains(&p.1)), "{:?}", shown(&out));
         std::fs::remove_file(&out).unwrap();
-        for ranges in [&[(1.0, 2.5)][..], &[(0.0, 0.5), (1.0, 1.5), (2.0, 2.9)]] {
-            media::copy_ranges(&clip, &out, ranges, true).unwrap();
+        // On keyframes, between them, and several pieces: only what the cuts leave is in the file.
+        for ranges in [&[(1.0, 2.5)][..], &[(0.5, 2.0)], &[(0.8, 3.0)], &[(0.0, 0.5), (1.0, 1.5), (2.0, 2.9)], &[(0.0, 1.0), (1.8, 3.0)]] {
+            media::splice(&clip, &out, ranges, &[], true).unwrap();
             check(ranges);
+        }
+        std::fs::remove_file(clip).unwrap();
+    }
+
+    /// On a still screen a caption has to come and go while the same picture stays up.
+    #[test]
+    fn a_caption_shows_on_a_still_screen() {
+        let clip = numbered("words", &(0..6).map(|s| s * SECOND).collect::<Vec<_>>(), 6 * SECOND, |_| true);
+        let out = clip.with_extension("cut.mp4");
+        let words = [("Hi".to_string(), 1.2, 1.7, 2)];
+        for whole in [false, true] {
+            if whole {
+                media::caption_all(&clip, &out, &[(0.0, 6.0)], &words, true).unwrap();
+            } else {
+                media::splice(&clip, &out, &[(0.0, 6.0)], &words, true).unwrap();
+            }
+            let mut dark = Vec::new();
+            media::decode_nv12(&out, 640, 368, |time, p| {
+                dark.push((time / 10_000, p[640 * 330 + 9].abs_diff(p[640 * 180 + 9]) > 4)); // the band stands out
+                Ok(())
+            })
+            .unwrap();
+            let begins = dark[0].0; // the processor's encoder starts a file one picture late
+            dark.iter_mut().for_each(|d| d.0 -= begins);
+            let at = |want: i64| dark.iter().find(|d| (d.0 - want).abs() < 3).map(|d| d.1);
+            assert!(at(1200).is_some() && at(1700).is_some(), "{whole}: {dark:?}");
+            // At the tiny bit rate of a still clip, encoding all of it blurs a difference this small.
+            assert!(whole || dark.iter().all(|d| d.1 == (1150..1650).contains(&d.0)), "{dark:?}");
+            std::fs::remove_file(&out).unwrap();
         }
         std::fs::remove_file(clip).unwrap();
     }
@@ -826,8 +854,7 @@ mod tests {
             (0..20).map(|s| s * SECOND).chain((0..60).map(|i| 20 * SECOND + i * SECOND / 30)).collect();
         let clip = numbered("still", &times, 22 * SECOND, |i| i < 20 || (i - 20) % 30 == 0);
         let out = clip.with_extension("cut.mp4");
-        assert!(media::copy_ranges(&clip, &out, &[(20.5, 21.5)], true).is_err(), "between keyframes");
-        media::copy_ranges(&clip, &out, &[(4.5, 5.5), (21.0, 22.0)], true).unwrap();
+        media::splice(&clip, &out, &[(4.5, 5.5), (21.0, 22.0)], &[], true).unwrap();
         let (seen, stored, length) = (shown(&out), media::stored_pictures(&out).len(), media::duration(&out).unwrap());
         for p in [clip, out] {
             std::fs::remove_file(p).unwrap();
@@ -877,11 +904,13 @@ mod tests {
             Ok(())
         })
         .unwrap();
-        // Its first second is hidden, and a copy would keep that: even an untouched start is refused.
+        // Its first second is hidden, and a copy would keep that: that part is encoded, whatever the cut.
         let trimmed = out.with_extension("cut.mp4");
         assert!(media::stored_pictures(&out).len() > seen.len());
-        assert!(media::copy_ranges(&out, &trimmed, &[(0.0, 1.0)], true).is_err());
-        media::export_ranges(&out, &trimmed, &[(0.0, 1.0)], media::Target::Same, true).unwrap();
+        media::splice(&out, &trimmed, &[(0.0, 1.4)], &[], true).unwrap();
+        assert_eq!(media::stored_pictures(&trimmed).len(), shown(&trimmed).len());
+        assert!(shown(&trimmed).iter().all(|p| p.1 >= 44), "{:?}", shown(&trimmed));
+        media::export_ranges(&out, &trimmed, &[(0.0, 0.4)], media::Target::Same, true).unwrap();
         let hidden = media::stored_pictures(&trimmed).windows(2).any(|w| w[1] - w[0] < SECOND / 300);
         // Encoding evens out the frame rate, and can open on one of the last hidden pictures.
         assert!(!hidden && shown(&trimmed).iter().all(|p| p.1 >= 38), "{:?}", shown(&trimmed));
