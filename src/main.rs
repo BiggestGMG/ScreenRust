@@ -2111,6 +2111,10 @@ fn main() {
             }
         }
         video::shutdown();
+        // The player waits for its own threads. Left to the very end of the program, when Windows
+        // has already stopped them, it would wait forever and keep the exe locked.
+        let trim = app(|a| a.video.trim.take());
+        drop(trim);
         writer::finish();
     }
 }
