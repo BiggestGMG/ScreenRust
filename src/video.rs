@@ -105,6 +105,7 @@ pub struct State {
     last_clip: Option<std::time::SystemTime>,     // newest replay clip (not manual recordings)
     age_shown: String,                            // the "last clip" text as last drawn
     scroll: i32,
+    grab: Option<i32>, // scrollbar being dragged: how far below its top the mouse holds it
     pub trim: Option<Trim>,
     pub busy: Option<&'static str>, // what a worker thread is doing
     pub auto: bool,                 // replay switched on because a game is fullscreen
@@ -1812,6 +1813,54 @@ pub fn card_rect(area: RECT, i: usize, scroll: i32, dpi: i32) -> RECT {
     RECT { left, top, right: left + px(CARD.0), bottom: top + px(CARD.1) }
 }
 
+/// The grid's scrollbar: its track, its thumb and the furthest scroll. None when every card fits.
+fn scroll_bar(area: RECT, count: usize, scroll: i32, dpi: i32) -> Option<(RECT, RECT, i32)> {
+    let px = |v: i32| v * dpi / 96;
+    // The status line covers the bottom of the grid.
+    let bottom = area.bottom - px(28);
+    let max = card_rect(area, count.checked_sub(1)?, 0, dpi).bottom + px(16) - bottom;
+    // The gap right of the last column is 16, so the track never covers a card.
+    let track = RECT { left: area.right - px(14), top: area.top + px(4), right: area.right, bottom: bottom - px(4) };
+    let (view, tall) = (bottom - area.top, track.bottom - track.top);
+    if max <= 0 || tall <= px(32) {
+        return None;
+    }
+    let size = ((tall as i64 * view as i64 / (view + max) as i64) as i32).max(px(32));
+    let top = track.top + ((tall - size) as i64 * scroll.clamp(0, max) as i64 / max as i64) as i32;
+    Some((track, RECT { left: track.right - px(9), top, right: track.right - px(3), bottom: top + size }, max))
+}
+
+/// Scroll with the mouse on the scrollbar. Returns false when the message is not for it.
+fn drag_scroll(a: &mut App, area: RECT, msg: u32, wp: WPARAM, at: POINT) -> bool {
+    if msg == WM_LBUTTONUP {
+        return a.video.grab.take().is_some();
+    }
+    let press = matches!(msg, WM_LBUTTONDOWN | WM_LBUTTONDBLCLK);
+    if press {
+        a.video.grab = None;
+    } else if msg != WM_MOUSEMOVE || wp & 1 == 0 || a.video.grab.is_none() {
+        return false;
+    }
+    let bar = if a.video.trim.is_none() { scroll_bar(area, a.video.clips.len(), a.video.scroll, a.scale) } else { None };
+    let Some((track, thumb, max)) = bar else { return false };
+    let size = thumb.bottom - thumb.top;
+    if press {
+        if at.x < track.left || at.y < track.top || at.y >= track.bottom {
+            return false;
+        }
+        // A click beside the thumb brings its middle to the mouse.
+        let on = at.y >= thumb.top && at.y < thumb.bottom;
+        a.video.grab = Some(if on { at.y - thumb.top } else { size / 2 });
+        if on {
+            return true;
+        }
+    }
+    let top = at.y - a.video.grab.unwrap_or(0) - track.top;
+    let room = (track.bottom - track.top - size).max(1);
+    a.video.scroll = (top.clamp(0, room) as i64 * max as i64 / room as i64) as i32;
+    true
+}
+
 /// The trim timeline strip inside `area`.
 pub fn timeline_rect(area: RECT, dpi: i32) -> RECT {
     let px = |v: i32| v * dpi / 96;
@@ -1973,6 +2022,9 @@ pub fn draw(a: &mut App, dc: HDC, area: RECT) {
                 ui::glyph(dc, ui::glyph::STAR_FULL, tag, ui::STAR);
             }
         }
+        if let Some((_, thumb, _)) = scroll_bar(area, a.video.clips.len(), a.video.scroll, dpi) {
+            ui::rounded(dc, thumb, px(3) as f32, if a.video.grab.is_some() { ui::MUTED } else { ui::SCROLL }, None);
+        }
     }
     if let Some((from, to)) = a.video.band {
         let r = RECT { left: from.x.min(to.x), top: from.y.min(to.y), right: from.x.max(to.x), bottom: from.y.max(to.y) };
@@ -2036,6 +2088,18 @@ pub fn mouse(area: RECT, msg: u32, wp: WPARAM, at: POINT) -> bool {
         Some(if end { t.to } else { t.from })
     };
     let trimming = app(|a| a.video.trim.is_some() && !a.fullscreen);
+    if app(|a| drag_scroll(a, area, msg, wp, at)) {
+        unsafe {
+            if msg == WM_LBUTTONUP {
+                ReleaseCapture();
+            } else if msg != WM_MOUSEMOVE {
+                SetFocus(main);
+                SetCapture(main);
+            }
+            InvalidateRect(main, null(), 0);
+        }
+        return true;
+    }
     match msg {
         WM_LBUTTONDOWN | WM_LBUTTONDBLCLK if trimming => {
             unsafe { SetFocus(main) };
@@ -2184,6 +2248,41 @@ mod tests {
             gif.windows(6).filter(|w| w[..4] == [0x21, 0xF9, 4, 4]).map(|w| u16::from_le_bytes([w[4], w[5]])).collect();
         assert_eq!(delays.iter().sum::<u16>(), 200, "{delays:?}");
         assert!((6..=8).contains(&delays.len()), "each picture is stored once: {delays:?}");
+    }
+
+    #[test]
+    fn the_scrollbar_reaches_both_ends() {
+        use super::*;
+        let mut a = crate::new_app();
+        a.scale = 96;
+        let area = RECT { left: 100, top: 50, right: 900, bottom: 600 };
+        let at = |x, y| POINT { x, y };
+        let add = |a: &mut App, n: usize| {
+            for i in 0..n {
+                a.video.clips.push(Clip { path: PathBuf::from(format!("{i}.mp4")), bytes: 1, starred: false });
+            }
+        };
+        assert!(scroll_bar(area, 0, 0, 96).is_none());
+        add(&mut a, 1);
+        assert!(!drag_scroll(&mut a, area, WM_LBUTTONDOWN, 1, at(895, 100)), "one card needs no scrollbar");
+        add(&mut a, 99);
+        let (track, thumb, max) = scroll_bar(area, 100, 0, 96).unwrap();
+        assert_eq!(thumb.top, track.top);
+        assert_eq!(scroll_bar(area, 100, max, 96).unwrap().1.bottom, track.bottom);
+        assert!(card_rect(area, columns(area, 96) - 1, 0, 96).right <= track.left);
+        // Holding the thumb does not move it; dragging far past the ends stops there.
+        assert!(drag_scroll(&mut a, area, WM_LBUTTONDOWN, 1, at(895, thumb.top + 5)));
+        assert_eq!(a.video.scroll, 0);
+        assert!(drag_scroll(&mut a, area, WM_MOUSEMOVE, 1, at(300, 5000)));
+        assert_eq!(a.video.scroll, max);
+        assert!(drag_scroll(&mut a, area, WM_MOUSEMOVE, 1, at(300, -5000)));
+        assert_eq!(a.video.scroll, 0);
+        assert!(drag_scroll(&mut a, area, WM_LBUTTONUP, 0, at(300, 0)));
+        assert!(!drag_scroll(&mut a, area, WM_MOUSEMOVE, 1, at(895, 300)), "released");
+        // A click on the track jumps there; a click on a card is not for the scrollbar.
+        assert!(drag_scroll(&mut a, area, WM_LBUTTONDOWN, 1, at(895, track.bottom - 1)));
+        assert_eq!(a.video.scroll, max);
+        assert!(!drag_scroll(&mut a, area, WM_LBUTTONDOWN, 1, at(300, 300)));
     }
 
     #[test]

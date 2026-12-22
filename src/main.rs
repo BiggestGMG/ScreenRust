@@ -2185,6 +2185,10 @@ mod preview {
         }
         a.video.selected = [0, 1].into();
         window(&mut a, "video.png");
+        for i in 0..40 {
+            a.video.clips.push(video::Clip { path: PathBuf::from(format!("Clip {i}.mp4")), bytes: 4_200_000, starred: false });
+        }
+        window(&mut a, "video_scroll.png");
         a.settings.video = false;
         let small = RECT { left: 0, top: 0, right: 584, bottom: 380 };
         for (name, video) in [("small_shots.png", false), ("small_video.png", true)] {

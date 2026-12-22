@@ -11,6 +11,7 @@ use std::{ptr::null, ptr::null_mut, sync::atomic::AtomicIsize, sync::atomic::Ord
 pub const CANVAS: u32 = 0xFF141414;
 pub const BAR: u32 = 0xFF1F1F1F;
 pub const LINE: u32 = 0xFF454545;
+pub const SCROLL: u32 = 0xFF707070;
 pub const TEXT: u32 = 0xFFF3F3F3;
 pub const MUTED: u32 = 0xFFABABAB;
 pub const ACCENT: u32 = 0xFF4CA0FF;
