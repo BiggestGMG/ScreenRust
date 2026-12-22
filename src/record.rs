@@ -756,48 +756,91 @@ fn capture(
 mod tests {
     use super::*;
 
-    /// A still screen is recorded as a picture a second, which makes the file's frame rate tiny.
-    #[test]
-    fn a_trim_after_a_still_part_starts_at_the_cut() {
+    /// A clip with a picture at each of `times`, each brighter than the last; `keys` are keyframes.
+    fn numbered(name: &str, times: &[i64], end: i64, keys: impl Fn(usize) -> bool) -> PathBuf {
         media::startup().unwrap();
         let f = Format { width: 640, height: 368, fps: 30, bitrate: 2_000_000 };
-        let step = SECOND / 30;
         let mut encoder = Video::new(None, f, Codec::H264).unwrap();
         let mut packets = Vec::new();
-        let times: Vec<i64> = (0..20).map(|s| s * SECOND).chain((0..60).map(|i| 20 * SECOND + i * step)).collect();
         for (i, &time) in times.iter().enumerate() {
             let mut nv12 = vec![20 + i as u8 * 2; 640 * 368];
             nv12.resize(640 * 368 * 3 / 2, 128);
-            let key = i < 20 || (i - 20) % 30 == 0;
-            encoder.encode(encoder::memory_frame(&nv12, time, step).unwrap(), key, &mut packets).unwrap();
+            encoder.encode(encoder::memory_frame(&nv12, time, SECOND / 30).unwrap(), keys(i), &mut packets).unwrap();
         }
         encoder.drain(&mut packets).unwrap();
         let kinds = (Kind(encoder.output_type().unwrap()), None, None);
-        let out = std::env::temp_dir().join(format!("screenrust-still-{}.mp4", std::process::id()));
-        let trimmed = out.with_extension("cut.mp4");
-        save(packets, &[], &[], &kinds, 0, 22 * SECOND, &out).unwrap();
-        // 20.5 s in is picture 15 of the lively part, and 4.5 s in is the still picture of 4 s.
-        media::copy_ranges(&out, &trimmed, &[(4.5, 5.5), (20.5, 21.5)], true).unwrap();
+        let out = std::env::temp_dir().join(format!("screenrust-{name}-{}.mp4", std::process::id()));
+        save(packets, &[], &[], &kinds, 0, end, &out).unwrap();
+        out
+    }
+
+    /// (milliseconds, which picture) for each one shown.
+    fn shown(path: &Path) -> Vec<(i64, i64)> {
         let mut seen = Vec::new();
-        media::decode_nv12(&trimmed, 640, 368, |time, picture| {
+        media::decode_nv12(path, 640, 368, |time, picture| {
             seen.push((time / 10_000, (picture[640 * 180 + 320] as i64 - 20 + 1) / 2));
             Ok(())
         })
         .unwrap();
-        let length = media::duration(&trimmed).unwrap();
-        for p in [out, trimmed] {
+        seen
+    }
+
+    /// What was cut out must not be in the file, not even where no player shows it.
+    #[test]
+    fn a_trim_keeps_nothing_that_was_cut_out() {
+        let times: Vec<i64> = (0..90).map(|i| i * SECOND / 30).collect();
+        let clip = numbered("trim", &times, 3 * SECOND, |i| i % 30 == 0);
+        let out = clip.with_extension("cut.mp4");
+        // Between keyframes: no copy, and nothing left behind.
+        for ranges in [&[(0.5, 2.0)][..], &[(1.0, 1.5), (2.2, 2.8)]] {
+            assert!(media::copy_ranges(&clip, &out, ranges, true).is_err() && !out.exists(), "{ranges:?}");
+        }
+        let check = |ranges: &[(f64, f64)]| {
+            let (stored, seen) = (media::stored_pictures(&out), shown(&out));
+            let wanted: Vec<i64> =
+                ranges.iter().flat_map(|r| (r.0 * 30.0).round() as i64..(r.1 * 30.0).round() as i64).collect();
+            assert_eq!((stored.len(), seen.len()), (wanted.len(), wanted.len()), "{ranges:?} {seen:?}");
+            for (i, (&(time, picture), &want)) in seen.iter().zip(&wanted).enumerate() {
+                assert!((time - i as i64 * 1000 / 30).abs() <= 2 && (picture - want).abs() <= 1, "{ranges:?} {i}: {seen:?}");
+            }
+            let length = media::duration(&out).unwrap();
+            assert!((length - wanted.len() as f64 / 30.0).abs() < 0.05, "{ranges:?}: {length}");
+            std::fs::remove_file(&out).unwrap();
+        };
+        // Encoded instead, which merges pictures this alike: every one stored is seen, and none is older.
+        media::export_ranges(&clip, &out, &[(0.5, 2.0)], media::Target::Same, true).unwrap();
+        assert_eq!(media::stored_pictures(&out).len(), shown(&out).len());
+        assert!(shown(&out).iter().all(|p| (14..=60).contains(&p.1)), "{:?}", shown(&out));
+        std::fs::remove_file(&out).unwrap();
+        for ranges in [&[(1.0, 2.5)][..], &[(0.0, 0.5), (1.0, 1.5), (2.0, 2.9)]] {
+            media::copy_ranges(&clip, &out, ranges, true).unwrap();
+            check(ranges);
+        }
+        std::fs::remove_file(clip).unwrap();
+    }
+
+    /// While the screen is still, each picture stays up for a second and is a keyframe.
+    #[test]
+    fn a_trim_opens_with_the_still_picture_at_the_cut() {
+        let times: Vec<i64> =
+            (0..20).map(|s| s * SECOND).chain((0..60).map(|i| 20 * SECOND + i * SECOND / 30)).collect();
+        let clip = numbered("still", &times, 22 * SECOND, |i| i < 20 || (i - 20) % 30 == 0);
+        let out = clip.with_extension("cut.mp4");
+        assert!(media::copy_ranges(&clip, &out, &[(20.5, 21.5)], true).is_err(), "between keyframes");
+        media::copy_ranges(&clip, &out, &[(4.5, 5.5), (21.0, 22.0)], true).unwrap();
+        let (seen, stored, length) = (shown(&out), media::stored_pictures(&out).len(), media::duration(&out).unwrap());
+        for p in [clip, out] {
             std::fs::remove_file(p).unwrap();
         }
         assert!((length - 2.0).abs() < 0.05, "{length}");
-        assert_eq!(seen.len(), 2 + 30, "{seen:?}");
-        for (i, &(time, shown)) in seen.iter().enumerate() {
-            // Milliseconds in the new file, and the picture that belongs there.
-            let (at, picture) = match i {
+        assert_eq!((stored, seen.len()), (32, 32), "{seen:?}");
+        for (i, &(time, picture)) in seen.iter().enumerate() {
+            let (at, want) = match i {
                 0 => (0, 4),
                 1 => (500, 5),
-                _ => (1000 + (i as i64 - 2) * 1000 / 30, 20 + 15 + i as i64 - 2),
+                _ => (1000 + (i as i64 - 2) * 1000 / 30, 50 + i as i64 - 2),
             };
-            assert!((time - at).abs() <= 9 && (shown - picture).abs() <= 1, "{i}: {seen:?}");
+            assert!((time - at).abs() <= 2 && (picture - want).abs() <= 1, "{i}: {seen:?}");
         }
     }
 
@@ -834,22 +877,18 @@ mod tests {
             Ok(())
         })
         .unwrap();
-        // Trimmed without encoding, each piece opens with the picture at its cut.
+        // Its first second is hidden, and a copy would keep that: even an untouched start is refused.
         let trimmed = out.with_extension("cut.mp4");
-        // The clip starts at picture 45.3, so 0.41 s in is picture 57.6 and 1.01 s in is 75.6.
-        media::copy_ranges(&out, &trimmed, &[(0.41, 0.8), (1.01, 1.4)], true).unwrap();
-        assert!((media::duration(&trimmed).unwrap() - 0.78).abs() < 0.05);
-        let mut kept = Vec::new();
-        media::decode_nv12(&trimmed, 640, 368, |time, picture| {
-            kept.push((time, (picture[640 * 180 + 320] as i64 - 20 + 1) / 2));
-            Ok(())
-        })
-        .unwrap();
+        assert!(media::stored_pictures(&out).len() > seen.len());
+        assert!(media::copy_ranges(&out, &trimmed, &[(0.0, 1.0)], true).is_err());
+        media::export_ranges(&out, &trimmed, &[(0.0, 1.0)], media::Target::Same, true).unwrap();
+        let hidden = media::stored_pictures(&trimmed).windows(2).any(|w| w[1] - w[0] < SECOND / 300);
+        // Encoding evens out the frame rate, and can open on one of the last hidden pictures.
+        assert!(!hidden && shown(&trimmed).iter().all(|p| p.1 >= 38), "{:?}", shown(&trimmed));
+        // A real cut leaves nothing from before it: half a second in is picture 60.
+        media::export_ranges(&out, &trimmed, &[(0.5, 1.0)], media::Target::Same, true).unwrap();
+        assert!(shown(&trimmed).iter().all(|p| p.1 >= 55), "{:?}", shown(&trimmed));
         std::fs::remove_file(&trimmed).unwrap();
-        println!("{kept:?}");
-        let second = kept.iter().position(|p| p.0 >= 38 * SECOND / 100).unwrap();
-        assert!((57..=58).contains(&kept[0].1) && (74..=76).contains(&kept[second].1), "{kept:?}");
-        assert!(kept.windows(2).all(|w| w[1].0 > w[0].0 && w[1].1 >= w[0].1), "{kept:?}");
         match std::env::var_os("KEEP") {
             Some(to) => std::fs::rename(&out, to).unwrap(),
             None => std::fs::remove_file(&out).unwrap(),

@@ -266,6 +266,33 @@ fn video_stream(reader: &IMFSourceReader) -> Result<u32> {
     Err(windows::core::Error::empty())
 }
 
+/// Copy a decoded NV12 picture into `packed` without its padding. Decoders pad every row, and the
+/// rows of the picture, to a multiple of 16 or more, and the media type does not say so.
+fn pack(buffer: &IMFMediaBuffer, w: usize, h: usize, packed: &mut Vec<u8>) -> Result<()> {
+    packed.resize(w * h * 3 / 2, 0);
+    let flat = windows::core::Interface::cast::<IMF2DBuffer>(buffer)?; // it knows its pitch
+    let (mut first, mut pitch) = (std::ptr::null_mut(), 0i32);
+    unsafe {
+        let room = buffer.GetMaxLength()? as usize;
+        flat.Lock2D(&mut first, &mut pitch)?;
+        let stride = pitch.unsigned_abs() as usize;
+        // The colour rows start after the padding. A picture that was resized on the way has none.
+        let rows = [h.next_multiple_of(16), h].into_iter().find(|rows| stride * rows * 3 / 2 <= room);
+        let rows = rows.filter(|_| pitch > 0 && stride >= w);
+        if let Some(rows) = rows {
+            let all = std::slice::from_raw_parts(first, stride * rows * 3 / 2);
+            for y in 0..h {
+                packed[y * w..][..w].copy_from_slice(&all[y * stride..][..w]);
+            }
+            for y in 0..h / 2 {
+                packed[w * h + y * w..][..w].copy_from_slice(&all[stride * rows + y * stride..][..w]);
+            }
+        }
+        flat.Unlock2D()?;
+        rows.map(|_| ()).ok_or_else(windows::core::Error::empty)
+    }
+}
+
 /// Call `frame` with every decoded picture (NV12, tightly packed) and its time.
 ///
 /// Exact clips begin with up to a second of pictures that pass in a moment (see `record::hurry`).
@@ -291,32 +318,7 @@ pub fn decode_nv12(path: &Path, width: u32, height: u32, mut frame: impl FnMut(i
                 None => r.time,
             };
             held = Some((run, r.time));
-            unsafe {
-                // Decoders pad every row (and the rows of the picture) to a multiple of 16 or
-                // more, and the media type does not say so. The buffer itself knows its pitch.
-                let buffer = sample.GetBufferByIndex(0)?;
-                let flat = windows::core::Interface::cast::<IMF2DBuffer>(&buffer)?;
-                let (mut first, mut pitch) = (std::ptr::null_mut(), 0i32);
-                flat.Lock2D(&mut first, &mut pitch)?;
-                let stride = pitch.unsigned_abs() as usize;
-                // The picture is padded to whole macroblocks; the colour rows start after the padding.
-                let rows = h.next_multiple_of(16);
-                let ok = pitch > 0 && stride >= w && stride * rows * 3 / 2 <= buffer.GetMaxLength()? as usize;
-                if ok {
-                    let all = std::slice::from_raw_parts(first, stride * rows * 3 / 2);
-                    for y in 0..h {
-                        packed[y * w..][..w].copy_from_slice(&all[y * stride..][..w]);
-                    }
-                    // The colour rows follow all the (padded) brightness rows.
-                    for y in 0..h / 2 {
-                        packed[w * h + y * w..][..w].copy_from_slice(&all[stride * rows + y * stride..][..w]);
-                    }
-                }
-                flat.Unlock2D()?;
-                if !ok {
-                    return Err(windows::core::Error::empty());
-                }
-            }
+            pack(&unsafe { sample.GetBufferByIndex(0)? }, w, h, &mut packed)?;
         }
         if r.flags & END != 0 {
             return held.map_or(Ok(()), |(run, _)| frame(run, &packed));
@@ -701,9 +703,12 @@ pub fn export(input: &Path, out: &Path, from: f64, to: f64, target: Target, soun
 
 /// Re-encode several pieces of a clip, one after the other, into one file. `sound` false drops the sound.
 pub fn export_ranges(input: &Path, out: &Path, ranges: &[(f64, f64)], target: Target, sound: bool) -> Result<()> {
-    // A plain trim keeps the pictures as they are: nothing is lost, and it takes a moment.
-    if target == Target::Same && copy_ranges(input, out, ranges, sound).is_ok() {
-        return Ok(());
+    // A trim that begins on a keyframe keeps the pictures as they are: nothing is lost, and it takes a moment.
+    if target == Target::Same {
+        match copy_ranges(input, out, ranges, sound) {
+            Ok(()) => return Ok(()),
+            Err(_) => drop(std::fs::remove_file(out)), // a copy that was given up halfway
+        }
     }
     // The graphics card does it with a tenth of the CPU time; if it refuses, the CPU will not.
     transcode(input, out, ranges, target, true, sound).or_else(|_| transcode(input, out, ranges, target, false, sound))
@@ -720,21 +725,40 @@ fn wait_for_disk(sink: &IMFSinkWriter, stream: u32) {
     }
 }
 
-/// Copy several pieces of a clip into one file without re-encoding. A piece can only start on a
-/// keyframe, so the pictures before the cut pass in a moment, as in a replay clip (`record::hurry`).
-/// Fails on files this cannot be done with, such as those that store pictures out of order.
+/// The time of the picture on screen at `start`, if a copy can begin with it: it has to be a
+/// keyframe, because any other needs the pictures before it, and those were cut out.
+fn clean_start(source: &IMFSourceReader, video: u32, start: i64) -> Result<i64> {
+    const CLOSE: i64 = SECOND / 1000; // files round their times
+    let mut first = None;
+    unsafe {
+        source.SetStreamSelection(ANY_STREAM, false)?;
+        source.SetStreamSelection(video, true)?;
+    }
+    seek(source, start as f64 / SECOND as f64)?;
+    loop {
+        let r = read(source, video)?;
+        if r.flags & END != 0 || r.sample.is_some() && r.time > start + CLOSE {
+            return first.ok_or_else(windows::core::Error::empty);
+        }
+        if let Some(sample) = r.sample {
+            let key = unsafe { sample.GetUINT32(&MFSampleExtension_CleanPoint) }.unwrap_or(0) != 0;
+            first = key.then_some(r.time);
+        }
+    }
+}
+
+/// Copy several pieces of a clip into one file without re-encoding. Nothing that was cut out may
+/// stay in the file, not even unseen, so this fails, before it writes anything, unless every piece
+/// begins on a keyframe. It also fails on files that hide pictures or store them out of order.
 pub fn copy_ranges(input: &Path, out: &Path, ranges: &[(f64, f64)], sound: bool) -> Result<()> {
-    // As many as a second of the fastest recording: more would hold up a player at the start.
-    const MOST_EARLY: usize = 240;
     let no = windows::core::Error::empty;
     let source = reader(input, false)?;
     let video_at = first_stream(&source, &MFMediaType_Video).ok_or_else(no)?;
     let audio_at = first_stream(&source, &MFMediaType_Audio).filter(|_| sound);
+    let ticks = |seconds: f64| (seconds * SECOND as f64) as i64;
+    let firsts = ranges.iter().map(|r| clean_start(&source, video_at, ticks(r.0))).collect::<Result<Vec<i64>>>()?;
     unsafe {
         let kind = source.GetNativeMediaType(video_at, 0)?;
-        let rate = kind.GetUINT64(&MF_MT_FRAME_RATE)?;
-        // Half a frame. The rate is an average, and tiny for a recording of a mostly still screen.
-        let half = (SECOND * (rate as u32).max(1) as i64 / (rate >> 32).max(1) as i64 / 2).min(SECOND / 120);
         let sink = sink(out, false, true)?;
         let v = sink.AddStream(&kind)?;
         sink.SetInputMediaType(v, &kind, None)?;
@@ -748,63 +772,40 @@ pub fn copy_ranges(input: &Path, out: &Path, ranges: &[(f64, f64)], sound: bool)
             None => None,
         };
         sink.BeginWriting()?;
-        let put = |sample: &IMFSample, time: i64, until: i64| -> Result<()> {
-            sample.SetSampleTime(time)?;
-            sample.SetSampleDuration((until - time).max(1))?;
-            let _ = sample.DeleteItem(&MFSampleExtension_DecodeTimestamp); // the same time, once in order
-            wait_for_disk(&sink, v);
-            sink.WriteSample(v, sample)
-        };
         let mut offset = 0i64; // where the next piece begins in the new file
-        for &(from, to) in ranges {
-            let (start, end) = ((from * SECOND as f64) as i64, (to * SECOND as f64) as i64);
+        for (&(from, to), first) in ranges.iter().zip(firsts) {
+            let (start, end) = (ticks(from), ticks(to));
             source.SetStreamSelection(ANY_STREAM, false)?;
             for at in [Some(video_at), audio_at].into_iter().flatten() {
                 source.SetStreamSelection(at, true)?;
             }
             seek(&source, from)?;
-            let mut early: Vec<IMFSample> = Vec::new();
             let mut held: Option<(IMFSample, i64)> = None; // its length is known when the next one arrives
-            let (mut last, mut open) = (i64::MIN, 1 + a.is_some() as usize);
+            let (mut last, mut open) = (None, 1 + a.is_some() as usize);
             while open > 0 {
                 let r = read(&source, ANY)?;
                 let picture = r.stream == video_at;
                 let over = r.flags & END != 0 || r.time >= end;
-                if picture && (over || r.sample.is_some()) {
-                    if !over && r.time <= last {
-                        return Err(no()); // stored out of order
+                if picture && (over || r.sample.is_some() && r.time >= first) {
+                    // Too close to be seen, as before the start of an exact replay clip, or out of order.
+                    if !over && last.replace(r.time).is_some_and(|before| r.time - before < PASSING) {
+                        return Err(no());
                     }
-                    last = r.time;
-                    if !over && r.time <= start + half {
-                        early.extend(r.sample);
-                        if early.len() > MOST_EARLY {
-                            return Err(no());
-                        }
-                        continue;
-                    }
-                    if held.is_none() {
-                        // Every picture before the cut is in: the last of them is the one to show.
-                        let first = early.first().ok_or_else(no)?;
-                        if first.GetUINT32(&MFSampleExtension_CleanPoint).unwrap_or(0) == 0 {
-                            return Err(no());
-                        }
-                        let count = early.len() as i64;
-                        let mut run = early.drain(..).enumerate().map(|(i, s)| (s, offset + half * i as i64 / count));
-                        held = run.next();
-                        for next in run {
-                            if let Some((s, time)) = held.replace(next) {
-                                put(&s, time, held.as_ref().map_or(time, |h| h.1))?;
-                            }
-                        }
-                    }
-                    let time = offset + r.time.min(end) - start;
+                    let time = offset + (r.time - start).max(0);
                     let next = r.sample.filter(|_| !over).map(|s| (s, time));
                     if let Some((s, since)) = std::mem::replace(&mut held, next) {
-                        put(&s, since, if over { offset + end - start } else { time })?;
+                        let until = if over { offset + end - start } else { time };
+                        s.SetSampleTime(since)?;
+                        s.SetSampleDuration((until - since).max(1))?;
+                        let _ = s.DeleteItem(&MFSampleExtension_DecodeTimestamp); // the same time, once in order
+                        wait_for_disk(&sink, v);
+                        sink.WriteSample(v, &s)?;
                     }
                 } else if !over
+                    && !picture
                     && r.time >= start
                     && let (Some(s), Some(a)) = (&r.sample, a)
+                    && r.time + s.GetSampleDuration().unwrap_or(0) <= end // a block that runs on holds sound that was cut out
                 {
                     s.SetSampleTime(offset + r.time - start)?;
                     let _ = s.DeleteItem(&MFSampleExtension_DecodeTimestamp); // the old time, and the sink believes it
@@ -823,6 +824,24 @@ pub fn copy_ranges(input: &Path, out: &Path, ranges: &[(f64, f64)], sound: bool)
             offset += end - start;
         }
         sink.Finalize()
+    }
+}
+
+/// The time of every picture stored in the file, seen or not.
+#[cfg(test)]
+pub fn stored_pictures(path: &Path) -> Vec<i64> {
+    let source = reader(path, false).unwrap();
+    let at = video_stream(&source).unwrap();
+    let mut times = Vec::new();
+    loop {
+        let r = read(&source, at).unwrap();
+        if r.sample.is_some() {
+            times.push(r.time);
+        }
+        if r.flags & END != 0 {
+            times.sort_unstable(); // some encoders store them out of order
+            return times;
+        }
     }
 }
 
@@ -906,16 +925,22 @@ fn transcode(input: &Path, out: &Path, ranges: &[(f64, f64)], target: Target, ha
         let mut finished = [false; 2];
         // The picture that is up: since when, when it last changed, and itself.
         let mut shown: Option<(i64, i64, IMFSample)> = None;
-        let put = |stream: u32, decoded: &IMFSample, time: i64, length: i64| -> Result<()> {
+        let mut packed = Vec::new();
+        let mut put = |stream: u32, decoded: &IMFSample, time: i64, length: i64| -> Result<()> {
             unsafe {
                 // A copy in a fresh sample: decoded ones carry their old timestamps along in
                 // attributes, and their buffers go back to the decoder.
                 let buffer = decoded.ConvertToContiguousBuffer()?;
-                let (mut data, mut len) = (std::ptr::null_mut(), 0);
-                buffer.Lock(&mut data, None, Some(&mut len))?;
-                let fresh = sample(std::slice::from_raw_parts(data, len as usize), offset + time - start, length);
-                buffer.Unlock()?;
-                let fresh = fresh?;
+                let fresh = if stream == picture {
+                    pack(&buffer, width as usize, height as usize, &mut packed)?;
+                    sample(&packed, offset + time - start, length)?
+                } else {
+                    let (mut data, mut len) = (std::ptr::null_mut(), 0);
+                    buffer.Lock(&mut data, None, Some(&mut len))?;
+                    let fresh = sample(std::slice::from_raw_parts(data, len as usize), offset + time - start, length);
+                    buffer.Unlock()?;
+                    fresh?
+                };
                 if stream == picture {
                     catch_up(&writer);
                 }
@@ -1203,6 +1228,77 @@ mod decode_tests {
         std::fs::remove_file(a).unwrap();
         std::fs::remove_file(b).unwrap();
         assert!((length - 1.0).abs() < 0.2, "captioned clip is {length} s");
+    }
+
+    /// Sound comes in blocks of 21 ms: one that reaches past the cut must not come along.
+    #[test]
+    fn a_copy_ends_its_sound_at_the_cut() {
+        startup().unwrap();
+        let f = Format { width: 320, height: 192, fps: 30, bitrate: 1_000_000 };
+        let id = std::process::id();
+        let dir = std::env::temp_dir();
+        let (a, b) = (dir.join(format!("screenrust-sound-in-{id}.mp4")), dir.join(format!("screenrust-sound-out-{id}.mp4")));
+        // The card stores pictures in order, which a copy needs; without one there is nothing to test.
+        let writer = Writer::create(&a, f, true, true).unwrap();
+        for i in 0..90 {
+            writer.video(&vec![(i % 100) as u8 + 60; 320 * 192 * 3 / 2], i).unwrap();
+            writer.audio(&[500; 3200], i * 1600).unwrap();
+        }
+        writer.finish().unwrap();
+        if copy_ranges(&a, &b, &[(0.0, 1.5)], true).is_ok() {
+            let source = reader(&b, false).unwrap();
+            let at = first_stream(&source, &MFMediaType_Audio).unwrap();
+            let (mut blocks, mut end) = (0, 0);
+            loop {
+                let r = read(&source, at).unwrap();
+                if let Some(s) = r.sample {
+                    blocks += 1;
+                    end = r.time + unsafe { s.GetSampleDuration().unwrap() };
+                }
+                if r.flags & END != 0 {
+                    break;
+                }
+            }
+            assert!(blocks > 60 && end <= 3 * SECOND / 2 + SECOND / 1000, "{blocks} blocks to {end}");
+            std::fs::remove_file(&b).unwrap();
+        }
+        std::fs::remove_file(a).unwrap();
+    }
+
+    /// 360 is not a multiple of 16, as 1080 is not: decoders pad such pictures below.
+    #[test]
+    fn an_export_keeps_the_colours_in_place() {
+        startup().unwrap();
+        let f = Format { width: 640, height: 360, fps: 30, bitrate: 4_000_000 };
+        let id = std::process::id();
+        let dir = std::env::temp_dir();
+        let (a, b) = (dir.join(format!("screenrust-colour-in-{id}.mp4")), dir.join(format!("screenrust-colour-out-{id}.mp4")));
+        let writer = Writer::create(&a, f, false, false).unwrap();
+        let mut picture = vec![120u8; 640 * 360 * 3 / 2];
+        picture[640 * 360..][..640 * 90].fill(90); // the upper half in another colour
+        picture[640 * 450..].fill(170);
+        for i in 0..30 {
+            writer.video(&picture, i).unwrap();
+        }
+        writer.finish().unwrap();
+        for target in [Target::Same, Target::Quality(65, 4320), Target::Fit(5_000_000)] {
+            for hardware in [true, false] {
+                transcode(&a, &b, &[(0.1, 0.9)], target, hardware, true).unwrap();
+                let mut seen = 0;
+                decode_nv12(&b, 640, 360, |_, p| {
+                    let row = |y: usize| p[640 * (360 + y) + 300];
+                    let right = [(0, 90u8), (3, 90), (84, 90), (95, 170), (179, 170)];
+                    assert!(right.iter().all(|&(y, c)| row(y).abs_diff(c) < 12), "{target:?} {hardware}: {:?}", right.map(|r| row(r.0)));
+                    seen += 1;
+                    Ok(())
+                })
+                .unwrap();
+                assert!(seen > 10);
+            }
+        }
+        for p in [a, b] {
+            std::fs::remove_file(p).unwrap();
+        }
     }
 
     /// The file writer lines up sound and picture, so it must be told when the sound is over.
