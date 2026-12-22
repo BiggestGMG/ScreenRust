@@ -156,7 +156,11 @@ impl Doc {
             }
             GdipDeleteGraphics(g);
         });
-        full.crop(self.crop)
+        let c = self.crop;
+        if (c.left, c.top, c.right, c.bottom) == (0, 0, full.w, full.ht) {
+            return full; // this runs on every pen move, so no needless copy
+        }
+        full.crop(c)
     }
 }
 
