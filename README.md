@@ -6,7 +6,7 @@ A fast screenshot and clip tool for Windows, written in Rust. One small exe, no 
 
 **Video clips**: a replay buffer that keeps the last 15 s to a few minutes in RAM and saves an exact-length clip on a hotkey, plus manual recording. It captures a whole screen or a single window, with game sound and microphone, up to 1080p at 60 fps, using the graphics card's H.264 encoder.
 
-**Library**: trim, cut parts out, compress to a size, star, rename, multi-select, and upload to Catbox or Litterbox.
+**Library**: trim, cut parts out, compress to a size, star, rename, multi-select, and upload to Catbox, Litterbox or a Discord webhook. New clips can go to the webhook automatically, and their links collect in one batch to paste.
 
 ## Build
 

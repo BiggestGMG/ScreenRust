@@ -2,6 +2,7 @@
 use crate::gfx::wide;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use windows_sys::Win32::{Storage::FileSystem::GetDriveTypeW, UI::Shell::*};
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -182,6 +183,47 @@ pub fn discord_webhook() -> Option<String> {
         .map(str::to_string)
 }
 
+/// The clips sent to Discord since the last new batch, oldest first. The link is empty if sending failed.
+pub fn batch() -> Vec<(PathBuf, String)> {
+    lines("batch.txt").iter().filter_map(|l| l.split_once('\t')).map(|(p, link)| (p.into(), link.into())).collect()
+}
+
+fn write_batch(all: Vec<(PathBuf, String)>) {
+    write_lines("batch.txt", all.into_iter().map(|(p, link)| format!("{}\t{link}", p.display())));
+}
+
+pub fn batch_links() -> Vec<String> {
+    batch().into_iter().map(|b| b.1).filter(|link| !link.is_empty()).collect()
+}
+
+pub fn add_to_batch(clip: &Path, link: &str) {
+    write_batch(batched(batch(), &current(clip), link));
+}
+
+/// Drop the first `count` clips: one may have been added while the user was asked.
+pub fn clear_batch(count: usize) {
+    write_batch(batch().into_iter().skip(count).collect());
+}
+
+/// Renames since the start, oldest first, for clips that are still being sent.
+static RENAMED: Mutex<Vec<(PathBuf, PathBuf)>> = Mutex::new(Vec::new());
+
+/// Where a clip is now, if it was renamed.
+pub fn current(clip: &Path) -> PathBuf {
+    let renamed = RENAMED.lock().unwrap_or_else(|e| e.into_inner());
+    renamed.iter().fold(clip.to_path_buf(), |at, (from, to)| if at == *from { to.clone() } else { at })
+}
+
+/// A clip sent again keeps its place, and a failure never costs a link that works.
+fn batched(mut all: Vec<(PathBuf, String)>, clip: &Path, link: &str) -> Vec<(PathBuf, String)> {
+    match all.iter_mut().find(|b| b.0 == clip) {
+        Some(_) if link.is_empty() => {}
+        Some(b) => b.1 = link.to_string(),
+        None => all.push((clip.to_path_buf(), link.to_string())),
+    }
+    all
+}
+
 /// Picture settings saved for a game: (resolution, rate, quality).
 pub fn profile(exe: &str) -> Option<(usize, usize, usize)> {
     profile_in(&lines("profiles.txt"), exe)
@@ -219,7 +261,7 @@ pub fn toggle_star(clip: &Path) -> bool {
     on
 }
 
-/// Rename a clip, keeping its star.
+/// Rename a clip, keeping its star and its place in the batch.
 pub fn rename(from: &Path, to: &Path) -> std::io::Result<()> {
     if to.exists() {
         return Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists));
@@ -230,6 +272,12 @@ pub fn rename(from: &Path, to: &Path) -> std::io::Result<()> {
     if starred {
         toggle_star(from);
         toggle_star(to);
+    }
+    RENAMED.lock().unwrap_or_else(|e| e.into_inner()).push((from.to_path_buf(), to.to_path_buf()));
+    let mut all = batch();
+    if let Some(b) = all.iter_mut().find(|b| b.0 == from) {
+        b.0 = to.to_path_buf();
+        write_batch(all);
     }
     Ok(())
 }
@@ -304,6 +352,28 @@ mod tests {
         assert_eq!(over_limit(&clips, 200), Vec::<usize>::new());
         assert_eq!(over_limit(&clips, 100), [3]);
         assert_eq!(over_limit(&clips, 0), [3, 1]);
+    }
+
+    #[test]
+    fn a_batch_grows_and_keeps_its_links() {
+        let (a, b) = (Path::new("a.mp4"), Path::new("b.mp4"));
+        let all = batched(batched(Vec::new(), a, "link a"), b, "");
+        assert_eq!(all, [(a.into(), "link a".into()), (b.into(), String::new())]);
+        let all = batched(batched(all, a, ""), b, "link b");
+        assert_eq!(all, [(a.into(), "link a".into()), (b.into(), "link b".into())]);
+    }
+
+    #[test]
+    fn a_renamed_clip_is_found_again() {
+        let root = std::env::temp_dir().join(format!("screenrust-rename-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let [a, b, c] = ["a.mp4", "b.mp4", "c.mp4"].map(|n| root.join(n));
+        std::fs::write(&a, "clip").unwrap();
+        rename(&a, &b).unwrap();
+        rename(&b, &c).unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(current(&a), c);
+        assert_eq!(current(&root), root);
     }
 
     #[test]

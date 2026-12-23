@@ -4,7 +4,7 @@ use crate::record::{self, Command, Config, Event, Recorder};
 use crate::{App, app, gpu, hotkey, library, media, player::Player, popup, tray, ui};
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, atomic::Ordering::Relaxed};
+use std::sync::{Mutex, atomic::{AtomicBool, AtomicU64, Ordering::Relaxed}};
 use std::{ptr::null, ptr::null_mut, time::Instant};
 use windows_sys::Win32::{
     Foundation::*, Graphics::Gdi::*, System::DataExchange::*, System::Memory::*, System::Threading::*,
@@ -41,6 +41,14 @@ pub fn check_codec() {
     }
 }
 const DISCORD_BYTES: u64 = 19_500_000; // the free limit is 20 MB
+/// What a webhook may send, in MB, by the boost level of its server. Nitro belongs to a user, so it does not count.
+pub const WEBHOOK_LIMITS: [(u64, &str); 3] =
+    [(20, "No boosts, level 1, or not sure: 20 MB"), (50, "Level 2: 50 MB"), (100, "Level 3: 100 MB")];
+const TOO_BIG: &str = "The file is too large for this Discord server.";
+/// The smallest size Discord refused, so the next clip is not sent for nothing.
+static REFUSED: AtomicU64 = AtomicU64::new(u64::MAX);
+/// Off stops the clips that still wait to be sent.
+static SENDING: AtomicBool = AtomicBool::new(false);
 const CARD: (i32, i32) = (192, 150); // logical card size
 const THUMB: (i32, i32) = (192, 108);
 const THUMBS_KEPT: usize = 1000; // in memory, 80 KB each; more than the largest screen shows
@@ -55,6 +63,8 @@ pub enum Message {
     /// A trim or shrink finished.
     Exported(Result<PathBuf, String>),
     Uploaded(usize, Vec<(PathBuf, Result<String, String>)>),
+    /// An automatic upload ended: the link, and the bytes of the clip and of what was sent.
+    Sent(PathBuf, Result<(String, u64, u64), String>),
     BackedUp(Result<(), String>),
     TrimFrames(Vec<Bitmap>),
 }
@@ -922,12 +932,15 @@ pub fn rename() {
 
 /// Put the files themselves on the clipboard, ready to paste into Discord or a folder.
 pub fn copy_file() {
-    let chosen = chosen_all();
-    if chosen.is_empty() {
-        return;
+    copy_files(chosen_all().into_iter().map(|c| c.0).collect());
+}
+
+fn copy_files(files: Vec<PathBuf>) -> bool {
+    if files.is_empty() {
+        return false;
     }
     let mut list: Vec<u16> = Vec::new();
-    for (path, ..) in &chosen {
+    for path in &files {
         list.extend(path.to_string_lossy().encode_utf16().chain([0]));
     }
     list.push(0);
@@ -945,6 +958,7 @@ pub fn copy_file() {
     if !ok {
         crate::message("Could not copy the files. Try again.", MB_ICONWARNING);
     }
+    ok
 }
 
 fn set_clipboard(format: u32, memory: HANDLE) -> bool {
@@ -1745,10 +1759,126 @@ fn upload_pixeldrain(path: &Path) -> Result<String, String> {
     Ok(format!("https://pixeldrain.com/u/{id}"))
 }
 
+/// Without `wait`, Discord answers with nothing, so there is no link.
+fn with_wait(hook: &str) -> String {
+    format!("{hook}{}wait=true", if hook.contains('?') { '&' } else { '?' })
+}
+
+fn discord_error(e: String) -> String {
+    if e.contains("returned error: 413") { TOO_BIG.to_string() } else { e }
+}
+
 fn upload_discord(path: &Path) -> Result<String, String> {
     let hook = library::discord_webhook().ok_or("No Discord webhook is set.")?;
-    let body = curl_upload(&hook, "files[0]", path)?;
-    library::json_value(&body, "url").ok_or_else(|| "Discord accepted it but sent no link.".to_string())
+    let body = curl_upload(&with_wait(&hook), "files[0]", path)
+        .map_err(discord_error)?;
+    // JSON may write "&" as an escape.
+    library::json_value(&body, "url").map(|link| link.replace(r"\u0026", "&")).ok_or_else(|| "Discord accepted it but sent no link.".to_string())
+}
+
+/// What to send, in order, until Discord takes one: None is the clip itself, Some a copy of that many bytes.
+/// The last is for servers that still have the older 10 MB limit.
+fn attempts(size: u64, limit_mb: u64, refused: u64) -> Vec<Option<u64>> {
+    let below = refused.min(limit_mb * 1_000_000 + 1);
+    let copies = WEBHOOK_LIMITS.iter().rev().map(|l| l.0).chain([10]).map(|mb| mb * 975_000);
+    let whole = (size < below).then_some(None);
+    whole.into_iter().chain(copies.filter(|&fit| fit < size.min(below)).map(Some)).collect()
+}
+
+/// Another webhook or server may take more.
+pub fn forget_refusal() {
+    REFUSED.store(u64::MAX, Relaxed);
+}
+
+/// Keep clips that are not on their way yet from going out.
+pub fn stop_sending() {
+    SENDING.store(false, Relaxed);
+}
+
+/// Send a clip to the webhook, as a smaller copy if it has to be. The clip itself is only read.
+fn send_clip(path: &Path, limit_mb: u64) -> Result<(String, u64, u64), String> {
+    static TURN: Mutex<()> = Mutex::new(()); // one at a time, however fast the clips come
+    let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+    let path = &library::current(path); // it may have been renamed while it waited
+    let upload = |file: &Path| {
+        if SENDING.load(Relaxed) { upload_discord(file) } else { Err("Automatic sending was turned off.".to_string()) }
+    };
+    let hook = library::discord_webhook();
+    let bytes = |p: &Path| std::fs::metadata(p).map(|m| m.len()).map_err(|e| e.to_string());
+    let size = bytes(path)?;
+    let folder = std::env::temp_dir().join("ScreenRust-send");
+    let copy = folder.join(path.file_name().unwrap_or_default()); // Discord shows the name
+    let send = |fit: Option<u64>| -> Result<(Result<String, String>, u64), String> {
+        let Some(most) = fit else { return Ok((upload(path), size)) };
+        std::fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
+        media::startup()
+            .and_then(|()| media::export_ranges(path, &copy, &[(0.0, media::duration(path)?)], media::Target::Fit(most), true))
+            .map_err(|e| e.message())?;
+        Ok((upload(&copy), bytes(&copy)?))
+    };
+    let mut result = Err(TOO_BIG.to_string());
+    for fit in attempts(size, limit_mb, REFUSED.load(Relaxed)) {
+        if !SENDING.load(Relaxed) {
+            result = Err("Automatic sending was turned off.".to_string());
+            break; // before the work of making a copy
+        }
+        result = send(fit).and_then(|(link, sent)| {
+            // A webhook that was changed meanwhile may take more.
+            if link.as_ref().is_err_and(|e| e == TOO_BIG) && hook == library::discord_webhook() {
+                REFUSED.fetch_min(fit.unwrap_or(size).min(sent), Relaxed);
+            }
+            Ok((link?, size, sent))
+        });
+        if !result.as_ref().is_err_and(|e| e == TOO_BIG) {
+            break;
+        }
+    }
+    let _ = std::fs::remove_dir_all(&folder);
+    result
+}
+
+/// Put every link of the batch on the clipboard, and say how that went.
+fn copy_links() -> String {
+    let text = library::batch_links().join("\n");
+    if !copy_text(&text) {
+        return "The clipboard is in use by another program. Use More > Uploads and updates > Copy clip links.".into();
+    }
+    let long = " They are too long for one message without Nitro (2,000 characters). Paste them in parts.";
+    format!("All links are on your clipboard.{}", if text.len() > 2000 { long } else { "" })
+}
+
+pub fn copy_batch_links() {
+    let count = library::batch_links().len();
+    let text = if count == 0 {
+        "There are no clip links yet. A clip you send to Discord adds its link here.".to_string()
+    } else {
+        format!(
+            "Clip links in this batch: {count}\n{}\n\nPaste them inside Discord. Outside Discord, the links can stop working after about a day.",
+            copy_links()
+        )
+    };
+    crate::message(&text, MB_ICONINFORMATION);
+}
+
+/// The original clips, to paste from the user's own account: that is where Nitro counts.
+pub fn copy_batch_files() {
+    let all = library::batch();
+    let files: Vec<PathBuf> = all.iter().map(|b| b.0.clone()).filter(|p| p.exists()).collect();
+    let (count, missing) = (files.len(), all.len() - files.len());
+    if count == 0 {
+        crate::message("This batch has no clips on this PC.", MB_ICONINFORMATION);
+    } else if copy_files(files) {
+        let mut text = format!(
+            "Original clips on your clipboard: {count}\n\nPaste them in Discord. They are not compressed, and the limit of your own account counts: 20 MB for each file without Nitro, 50 MB with Nitro Basic, and more with Nitro."
+        );
+        if count > 10 {
+            text += "\n\nDiscord takes 10 files in one message, so it may not accept all of them at once.";
+        }
+        if missing > 0 {
+            text += &format!("\n\nNo longer in their folder, so not copied: {missing}");
+        }
+        crate::message(&text, MB_ICONINFORMATION);
+    }
 }
 
 /// Windows ships curl, so uploading needs no extra code.
@@ -1788,7 +1918,18 @@ pub fn handle(message: Message) {
                 popup::play_sound();
             }
             if kind == "Clip" {
-                app(|a| a.video.last_clip = Some(std::time::SystemTime::now()));
+                let (on, limit) = app(|a| {
+                    a.video.last_clip = Some(std::time::SystemTime::now());
+                    (a.settings.auto_send, WEBHOOK_LIMITS[a.settings.webhook_limit].0)
+                });
+                if on {
+                    SENDING.store(true, Relaxed);
+                    let path = path.clone();
+                    background(move || {
+                        let result = send_clip(&path, limit);
+                        Message::Sent(path, result)
+                    });
+                }
             }
             enforce_limit();
         }
@@ -1835,8 +1976,20 @@ pub fn handle(message: Message) {
             app(|a| a.video.busy = None);
             crate::redraw_all();
             let links: Vec<String> = results.iter().filter_map(|(_, r)| r.as_ref().ok().cloned()).collect();
-            let copied =
-                if !links.is_empty() && copy_text(&links.join("\n")) { "The links are on your clipboard." } else { "" };
+            let copied = if links.is_empty() {
+                String::new()
+            } else if host == 3 {
+                results.iter().for_each(|(path, r)| library::add_to_batch(path, r.as_deref().unwrap_or("")));
+                if app(|a| a.settings.batch_clip) {
+                    copy_links()
+                } else {
+                    "The links are saved: More > Uploads and updates > Copy clip links.".into()
+                }
+            } else if copy_text(&links.join("\n")) {
+                "The links are on your clipboard.".into()
+            } else {
+                String::new()
+            };
             let lines: Vec<String> = results
                 .iter()
                 .map(|(path, r)| {
@@ -1856,6 +2009,26 @@ pub fn handle(message: Message) {
             {
                 send_upload(host, failed);
             }
+        }
+        // Only notifications: a dialog would take the game's place on the screen.
+        Message::Sent(path, result) => {
+            library::add_to_batch(&path, result.as_ref().map_or("", |r| &r.0));
+            let text = match result {
+                Ok((_, before, after)) => {
+                    let mut text = format!("Clip sent to Discord. Links saved: {}.", library::batch_links().len());
+                    if after < before {
+                        let mb = |bytes: u64| bytes as f64 / 1e6;
+                        text += &format!(" Compressed from {:.0} MB to {:.0} MB.", mb(before), mb(after));
+                    }
+                    if app(|a| a.settings.batch_clip) {
+                        text += " ";
+                        text += &copy_links();
+                    }
+                    text
+                }
+                Err(e) => format!("Clip not sent to Discord. It is still in your library, so you can upload it by hand. {e}"),
+            };
+            tray::notify(main, &text);
         }
         Message::BackedUp(result) => {
             if let Err(e) = result {
@@ -2529,6 +2702,48 @@ mod tests {
         std::fs::remove_file(&file).unwrap();
         assert_eq!(reply.as_deref(), Ok("done"));
         assert!(answer.join().unwrap().starts_with("POST /hook/secret?wait=true "));
+    }
+
+    #[test]
+    fn a_clip_is_sent_whole_only_when_it_may_fit() {
+        use super::attempts;
+        const NEVER: u64 = u64::MAX;
+        assert_eq!(attempts(9_000_000, 20, NEVER), [None]);
+        assert_eq!(attempts(61_000_000, 20, NEVER), [Some(19_500_000), Some(9_750_000)]);
+        assert_eq!(attempts(30_000_000, 50, NEVER), [None, Some(19_500_000), Some(9_750_000)]);
+        // Refused at 30 MB before, so neither the clip nor a 50 MB copy goes out again.
+        assert_eq!(attempts(61_000_000, 50, 30_000_000), [Some(19_500_000), Some(9_750_000)]);
+        assert_eq!(attempts(9_000_000, 20, 8_000_000), []);
+    }
+
+    /// A smaller copy is only made if curl's words for "too large" are the ones looked for.
+    #[test]
+    fn a_refused_size_is_recognised() {
+        use std::io::{Read, Write};
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("http://{}/hook", server.local_addr().unwrap());
+        let answer = std::thread::spawn(move || {
+            let (mut caller, _) = server.accept().unwrap();
+            let (mut seen, mut part) = (Vec::new(), [0; 4096]);
+            while !String::from_utf8_lossy(&seen).contains("picture bytes") {
+                let n = caller.read(&mut part).unwrap();
+                assert!(n > 0, "the file never came");
+                seen.extend_from_slice(&part[..n]);
+            }
+            caller.write_all(b"HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+        });
+        let file = std::env::temp_dir().join(format!("screenrust-413-{}.txt", std::process::id()));
+        std::fs::write(&file, "picture bytes").unwrap();
+        let reply = super::curl_upload(&address, "files[0]", &file).map_err(super::discord_error);
+        std::fs::remove_file(&file).unwrap();
+        answer.join().unwrap();
+        assert_eq!(reply, Err(super::TOO_BIG.to_string()));
+    }
+
+    #[test]
+    fn the_webhook_is_asked_for_the_link() {
+        assert_eq!(super::with_wait("https://d/1/x"), "https://d/1/x?wait=true");
+        assert_eq!(super::with_wait("https://d/1/x?thread_id=2"), "https://d/1/x?thread_id=2&wait=true");
     }
 
     #[test]

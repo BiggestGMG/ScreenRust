@@ -156,6 +156,12 @@ const STEP: i32 = 249;
 const COUNTDOWN: i32 = 250;
 const TRIM_SOUND: i32 = 252;
 const MUTE_CLIP: i32 = 253;
+const AUTO_SEND: i32 = 254;
+const BATCH_CLIP: i32 = 255;
+const COPY_LINKS: i32 = 256;
+const COPY_BATCH: i32 = 257;
+const NEW_BATCH: i32 = 258;
+const WEBHOOK_LIMIT: i32 = 470; // + index into video::WEBHOOK_LIMITS
 
 pub struct App {
     pub settings: Settings,
@@ -1148,6 +1154,15 @@ fn more_menu() {
         ]),
         sub("Uploads and updates", vec![
             item(UPLOAD_SETUP, if library::discord_webhook().is_some() { "Change Discord webhook..." } else { "Set Discord webhook..." }, false),
+            item(AUTO_SEND, "Send new clips to Discord automatically", s.auto_send),
+            sub("Webhook size limit (server boosts)", choices(video::WEBHOOK_LIMITS.iter().enumerate()
+                .map(|(i, l)| (WEBHOOK_LIMIT + i as i32, l.1.to_string(), i == s.webhook_limit)).collect())),
+            item(BATCH_CLIP, "Keep all clip links on the clipboard", s.batch_clip),
+            Entry::Line,
+            item(COPY_LINKS, format!("Copy clip links ({})", library::batch_links().len()), false),
+            item(COPY_BATCH, "Copy batch as files (for Nitro)", false),
+            item(NEW_BATCH, "Start a new batch...", false),
+            Entry::Line,
             item(CHECK_UPDATE, "Check for updates now", false),
             item(AUTO_UPDATE, "Check for updates automatically", s.auto_update),
         ]),
@@ -1165,6 +1180,64 @@ fn store(f: impl FnOnce(&mut Settings)) {
         f(&mut a.settings);
         a.settings.store();
     });
+}
+
+/// What a webhook's size limit costs the user.
+fn compression_warning(limit: usize) -> String {
+    format!(
+        "Clips above {} MB are compressed before they are sent. This has a cost:\n\
+        - The sent copy looks worse, mostly in fast motion. Longer clips lose more.\n\
+        - Compression uses your graphics card or processor, so your game can lose frames for a moment.\n\
+        - The clip arrives later.\n\n\
+        Your original clip does not change. To avoid compression, use shorter clips or a lower resolution. \
+        With Nitro, use \"Copy batch as files\" and paste the originals yourself.",
+        video::WEBHOOK_LIMITS[limit].0
+    )
+}
+
+/// Turn automatic sending on, after the user has seen where clips go and what it costs.
+fn start_auto_send() {
+    if library::discord_webhook().is_none() {
+        message(
+            "Automatic sending needs a Discord webhook.\n\n\
+            In Discord, open Server Settings > Integrations > Webhooks. Make a webhook, choose its channel, and copy its URL. \
+            Paste the URL in the next window.\n\n\
+            Keep the URL secret. Anyone who has it can post to your channel.",
+            MB_ICONINFORMATION,
+        );
+        command(UPLOAD_SETUP);
+        if library::discord_webhook().is_none() {
+            message("Automatic sending stays off, because no webhook is set. The URL must start with https://", MB_ICONINFORMATION);
+            return;
+        }
+    }
+    message(
+        "Next, choose the boost level of the server your webhook posts to. It sets the largest file the webhook can send.\n\n\
+        Your own Nitro does not count here, because a webhook does not post as you. If you are not sure, choose 20 MB.",
+        MB_ICONINFORMATION,
+    );
+    let (current, clipboard) = app(|a| (a.settings.webhook_limit, a.settings.batch_clip));
+    let items: Vec<String> = video::WEBHOOK_LIMITS.iter().map(|l| l.1.to_string()).collect();
+    let Some(limit) = choose(MORE, &items, current) else { return };
+    message(&compression_warning(limit), MB_ICONINFORMATION);
+    let question = format!(
+        "Send every new clip to Discord?\n\n\
+        Each clip goes out as soon as it is saved, before you can trim it. Everyone who can see the channel can watch it. \
+        Uploads use your internet connection while you play. Recordings are not sent.{}",
+        if clipboard {
+            "\n\nEach upload also puts all clip links on your clipboard and replaces what you copied. \
+            You can turn that off under More > Uploads and updates."
+        } else {
+            ""
+        }
+    );
+    if message(&question, MB_YESNO | MB_ICONWARNING) == IDYES {
+        video::forget_refusal();
+        store(|s| {
+            s.webhook_limit = limit;
+            s.auto_send = true;
+        });
+    }
 }
 
 fn set_tool(tool: i32) {
@@ -1669,6 +1742,51 @@ fn command(id: i32) {
                 input::ask_text("Discord webhook", "Paste the webhook URL from your Discord server settings.", &now)
             {
                 library::set_discord_webhook(&url);
+                video::forget_refusal();
+                if library::discord_webhook().is_none() && app(|a| a.settings.auto_send) {
+                    video::stop_sending();
+                    store(|s| s.auto_send = false);
+                    message("Automatic sending is off now, because no webhook is set.", MB_ICONINFORMATION);
+                }
+            }
+        }
+        AUTO_SEND if app(|a| a.settings.auto_send) => {
+            video::stop_sending();
+            store(|s| s.auto_send = false);
+        }
+        AUTO_SEND => start_auto_send(),
+        n if (WEBHOOK_LIMIT..WEBHOOK_LIMIT + video::WEBHOOK_LIMITS.len() as i32).contains(&n) => {
+            let limit = (n - WEBHOOK_LIMIT) as usize;
+            store(|s| s.webhook_limit = limit);
+            video::forget_refusal();
+            message(&compression_warning(limit), MB_ICONINFORMATION);
+        }
+        BATCH_CLIP => {
+            store(|s| s.batch_clip = !s.batch_clip);
+            if app(|a| a.settings.batch_clip) {
+                message(
+                    "Each upload to Discord will replace what you copied with all the clip links. \
+                    Turn this off to keep your clipboard. \"Copy clip links\" always works.",
+                    MB_ICONINFORMATION,
+                );
+            }
+        }
+        COPY_LINKS => video::copy_batch_links(),
+        COPY_BATCH => video::copy_batch_files(),
+        NEW_BATCH => {
+            let clips = library::batch().len();
+            if clips == 0 {
+                message("The batch is already empty.", MB_ICONINFORMATION);
+            } else if message(
+                &format!(
+                    "Start a new batch?\n\nThis clears the list. Clips: {clips}. Saved links: {}. \
+                    Your clips stay on this PC, and sent clips stay in Discord.",
+                    library::batch_links().len()
+                ),
+                MB_YESNO | MB_ICONQUESTION,
+            ) == IDYES
+            {
+                library::clear_batch(clips);
             }
         }
         n if (MONITOR..MONITOR + 8).contains(&n) => {

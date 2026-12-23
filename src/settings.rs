@@ -57,6 +57,9 @@ pub struct Settings {
     pub separate_mic: bool, // the microphone as its own audio track
     pub auto_update: bool,  // check GitHub for a newer version
     pub countdown: bool,    // wait 3 seconds before a manual recording
+    pub auto_send: bool,      // every new clip goes to the Discord webhook
+    pub batch_clip: bool,     // each sent clip puts all the batch's links on the clipboard
+    pub webhook_limit: usize, // index into video::WEBHOOK_LIMITS
 }
 
 impl Settings {
@@ -73,6 +76,7 @@ impl Settings {
             clip_key: [0x77, 0, 0, 0, 0, 0],      // F8
             record_key: [0x11, 0x77, 0, 0, 0, 0], // Ctrl+F8
             codec: 0, quality: 0, separate_mic: false, auto_update: true, countdown: true,
+            auto_send: false, batch_clip: true, webhook_limit: 0,
         };
         for (k, v) in text.lines().filter_map(|l| l.split_once('=')) {
             let n: usize = v.trim().parse().unwrap_or(0);
@@ -121,6 +125,9 @@ impl Settings {
                 "separate_mic" => s.separate_mic = n != 0,
                 "auto_update" => s.auto_update = n != 0,
                 "countdown" => s.countdown = n != 0,
+                "auto_send" => s.auto_send = n != 0,
+                "batch_clip" => s.batch_clip = n != 0,
+                "webhook_limit" if n < crate::video::WEBHOOK_LIMITS.len() => s.webhook_limit = n,
                 "mode" if n <= FULL_MODE => s.mode = n,
                 "delay" if DELAYS.contains(&n) => s.delay = n,
                 "copy" => s.copy = n != 0,
@@ -161,6 +168,9 @@ impl Settings {
             self.mode, self.delay, self.copy as u8, self.save as u8, list(self.key), self.ask as u8,
             self.outline as u8, self.outline_color, self.notify as u8, self.tray as u8, self.separate_mic as u8,
             self.auto_update as u8, self.countdown as u8
+        ) + &format!(
+            "auto_send={}\nbatch_clip={}\nwebhook_limit={}\n",
+            self.auto_send as u8, self.batch_clip as u8, self.webhook_limit
         )
     }
 
@@ -232,6 +242,7 @@ mod tests {
             exact: false, interface: 150, window: [-8, 40, 900, 600], maximized: true, favor_recording: true, badge: 2, capture_border: true, cut_window: true, sound: false, mic: true,
             clip_key: [0x78, 0, 0, 0, 0, 0], record_key: [0x10, 0x78, 0, 0, 0, 0],
             codec: 1, quality: 2, separate_mic: true, auto_update: false, countdown: false,
+            auto_send: true, batch_clip: false, webhook_limit: 2,
         };
         assert_eq!(Settings::parse(&s.text()), s);
         let native = Settings { resolution: crate::record::RESOLUTIONS.len(), rate: crate::record::RATES.len(), ..s };
