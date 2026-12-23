@@ -510,6 +510,15 @@ impl Muxer {
     }
 }
 
+/// A piece of the replay buffer that fits in one file.
+pub struct Part {
+    pub video: Vec<Packet>,
+    pub audio: Vec<Packet>,
+    pub mic: Vec<Packet>, // empty unless it has its own track
+    pub epoch: u32,
+    pub end: i64, // when its last picture stops showing
+}
+
 /// The replay buffer: compressed video and sound of the last moments, held in memory.
 #[derive(Default)]
 pub struct Ring {
@@ -542,15 +551,33 @@ impl Ring {
         self.video.iter().rposition(|p| p.epoch != epoch).map_or(0, |i| i + 1)
     }
 
-    /// The last `keep` of the buffer at its newest size, beginning on a keyframe:
-    /// the pictures, the sound, and the microphone when it has its own track.
-    pub fn last(&self, now: i64, keep: i64) -> (Vec<Packet>, Vec<Packet>, Vec<Packet>) {
-        let from = self.current();
-        let first = self.video.iter().skip(from).rposition(|p| p.key && p.time <= now - keep).map_or(from, |i| i + from);
-        let video: Vec<Packet> = self.video.iter().skip(first).skip_while(|p| !p.key).cloned().collect();
-        let start = video.first().map_or(now, |p| p.time);
-        let within = |p: &&Packet| p.time >= start;
-        (video, self.audio.iter().filter(within).cloned().collect(), self.mic.iter().filter(within).cloned().collect())
+    /// The last `keep` of the buffer, oldest first, each part beginning on a keyframe. There is
+    /// one part for each size the video had, because a file cannot change size.
+    pub fn last(&self, now: i64, keep: i64) -> Vec<Part> {
+        let oldest = now - keep;
+        let mut parts: Vec<Part> = Vec::new();
+        let (mut to, mut end) = (self.video.len(), now);
+        while to > 0 && end > oldest {
+            let epoch = self.video[to - 1].epoch;
+            let from = (0..to).rfind(|&i| self.video[i].epoch != epoch).map_or(0, |i| i + 1);
+            let first = (from..to).rfind(|&i| self.video[i].key && self.video[i].time <= oldest).unwrap_or(from);
+            let video: Vec<Packet> = self.video.range(first..to).skip_while(|p| !p.key).cloned().collect();
+            if let Some(start) = video.first().map(|p| p.time) {
+                // What is left of an older size can be too short to be worth a file.
+                if parts.is_empty() || end - start.max(oldest) >= SECOND {
+                    let within = |p: &&Packet| p.time >= start && p.time < end;
+                    let [audio, mic] = [&self.audio, &self.mic].map(|t| t.iter().filter(within).cloned().collect());
+                    parts.push(Part { video, audio, mic, epoch, end });
+                }
+            }
+            (to, end) = (from, self.video[from].time);
+        }
+        // Asked for just after a change: a few pictures of the new size are no clip.
+        if parts.len() > 1 && now - parts[0].video[0].time < SECOND {
+            parts.remove(0);
+        }
+        parts.reverse();
+        parts
     }
 
     pub fn bytes(&self) -> usize {
@@ -580,8 +607,16 @@ mod tests {
             p.epoch = 1;
         }
         assert_eq!(r.current(), 40);
-        let (video, ..) = r.last(6 * SECOND, 5 * SECOND);
-        assert_eq!((video[0].time, video.len()), (4 * SECOND, 20));
+        let shape = |parts: Vec<Part>| -> Vec<_> {
+            parts.iter().map(|p| (p.epoch, p.video[0].time, p.video.len(), p.audio.len(), p.end)).collect()
+        };
+        // The part before the change is kept as well, with only its own sound.
+        assert_eq!(shape(r.last(6 * SECOND, 5 * SECOND)), [(0, SECOND, 30, 30, 4 * SECOND), (1, 4 * SECOND, 20, 20, 6 * SECOND)]);
+        // The other way round: the new size has only just begun.
+        assert_eq!(shape(r.last(4 * SECOND + SECOND / 2, 3 * SECOND)), [(0, SECOND, 30, 30, 4 * SECOND)]);
+        // Half a second of the old size is not worth a file, and none of it is nothing to save.
+        assert_eq!(shape(r.last(6 * SECOND, 5 * SECOND / 2)), [(1, 4 * SECOND, 20, 20, 6 * SECOND)]);
+        assert_eq!(shape(r.last(6 * SECOND, SECOND)), [(1, 5 * SECOND, 10, 10, 6 * SECOND)]);
     }
 
     #[test]
@@ -590,7 +625,7 @@ mod tests {
         r.trim(6 * SECOND, 3 * SECOND);
         assert_eq!((r.video[0].time, r.audio[0].time, r.video.len()), (3 * SECOND, 3 * SECOND, 30));
         assert_eq!(r.bytes(), 600);
-        let (video, audio, _) = r.last(6 * SECOND, SECOND * 3 / 2);
+        let Part { video, audio, .. } = r.last(6 * SECOND, SECOND * 3 / 2).pop().unwrap();
         // 1.5 s back is 4.5 s; the keyframe before it is at 4 s.
         assert_eq!((video[0].time, audio[0].time, video.len()), (4 * SECOND, 4 * SECOND, 20));
     }
@@ -602,7 +637,7 @@ mod tests {
         r.trim(6 * SECOND, 3 * SECOND);
         assert_eq!((r.mic[0].time, r.mic.len()), (3 * SECOND, 30));
         assert_eq!(r.bytes(), 900); // pictures, sound and mic
-        let (_, _, mic) = r.last(6 * SECOND, SECOND);
+        let mic = r.last(6 * SECOND, SECOND).pop().unwrap().mic;
         assert_eq!((mic[0].time, mic.len()), (5 * SECOND, 10));
     }
 }

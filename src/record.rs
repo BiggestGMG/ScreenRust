@@ -8,13 +8,13 @@ use crate::encoder::{self, Audio, Codec, Muxer, Packet, Pool, Ring, SECOND, Vide
 use crate::media::{self, Format};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, mpsc::{Receiver, Sender, channel}};
 use std::time::{Duration, Instant};
 use std::{collections::VecDeque, thread::JoinHandle};
 use windows::{
     Win32::Media::MediaFoundation::IMFMediaType,
     Win32::Media::Audio::*,
-    Win32::System::Com::{CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx},
+    Win32::System::Com::{CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree},
     core::{Interface, PCWSTR, Result, implement},
 };
 use windows_sys::Win32::Graphics::Dwm::DwmFlush;
@@ -79,6 +79,8 @@ pub enum Event {
     Saved(PathBuf),
     Failed(String),
     Warning(String),
+    /// A sound source is gone; the recording goes on without it until it is back.
+    Silent(&'static str),
 }
 
 pub struct Recorder {
@@ -208,11 +210,93 @@ pub fn nv12_to_bgra(src: &[u8], (sw, sh): (u32, u32), (dw, dh): (u32, u32), out:
 
 // ---------------------------------------------------------------- sound
 
+/// The device Windows plays on or listens to now.
+fn default_device(loopback: bool) -> Result<IMMDevice> {
+    unsafe {
+        let devices: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+        #[cfg(test)]
+        if let Some(id) = TEST_DEVICE.lock().unwrap().as_ref() {
+            return devices.GetDevice(&windows::core::HSTRING::from(id));
+        }
+        devices.GetDefaultAudioEndpoint(if loopback { eRender } else { eCapture }, eConsole)
+    }
+}
+
+#[cfg(test)]
+static TEST_DEVICE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// A sound source that comes back: Windows ends a stream for good when its device is unplugged,
+/// taken over or set up again, and a stream stays on the old device when the default changes.
+struct Ear {
+    loopback: bool,
+    source: Option<Source>,
+    opened: Receiver<Result<Source>>,
+    lost: Arc<AtomicBool>, // asks for a new source; the thread ends when only it holds this
+    told: bool,
+}
+
+impl Ear {
+    /// Devices are opened on a thread of their own: it can take long enough to drop pictures.
+    fn new(loopback: bool, process: Option<u32>) -> Ear {
+        let (send, opened) = channel();
+        let lost = Arc::new(AtomicBool::new(false));
+        let ask = lost.clone();
+        std::thread::spawn(move || {
+            unsafe {
+                let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            }
+            let mut open = None; // which device; one program's sound does not depend on it
+            while Arc::strong_count(&ask) > 1 {
+                let wanted = match process {
+                    Some(_) => Some(String::new()),
+                    None => default_device(loopback).and_then(|d| unsafe { device_id(&d) }).ok(),
+                };
+                if ask.swap(false, Relaxed) || open.is_none() || open != wanted {
+                    let source = Source::open(loopback, process);
+                    open = wanted.filter(|_| source.is_ok());
+                    if send.send(source).is_err() {
+                        return;
+                    }
+                }
+                std::thread::sleep(Duration::from_secs(1));
+            }
+        });
+        Ear { loopback, source: None, opened, lost, told: false }
+    }
+
+    /// Take in new sound. True when the source has just gone and could not be opened again.
+    fn pull(&mut self) -> bool {
+        let mut gone = false;
+        for source in self.opened.try_iter() {
+            gone = source.is_err() && !self.told;
+            self.told = source.is_err();
+            self.source = source.ok();
+        }
+        if self.source.as_mut().is_some_and(|s| s.pull().is_err()) {
+            self.source = None;
+            self.lost.store(true, Relaxed);
+        }
+        gone
+    }
+}
+
+unsafe fn device_id(device: &IMMDevice) -> Result<String> {
+    unsafe {
+        let id = device.GetId()?;
+        let text = id.to_string();
+        CoTaskMemFree(Some(id.0.cast()));
+        Ok(text.unwrap_or_default())
+    }
+}
+
 struct Source {
     client: IAudioClient,
     capture: IAudioCaptureClient,
     queue: VecDeque<i16>,
 }
+
+// SAFETY: made and used on threads of the same multithreaded apartment, by one at a time.
+unsafe impl Send for Source {}
 
 impl Source {
     /// `loopback` records what the speakers play, otherwise the default microphone.
@@ -221,12 +305,7 @@ impl Source {
         unsafe {
             let client: IAudioClient = match process {
                 Some(id) => process_client(id)?,
-                None => {
-                    let devices: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
-                    let device =
-                        devices.GetDefaultAudioEndpoint(if loopback { eRender } else { eCapture }, eConsole)?;
-                    device.Activate(CLSCTX_ALL, None)?
-                }
+                None => default_device(loopback)?.Activate(CLSCTX_ALL, None)?,
             };
             let format = WAVEFORMATEX {
                 wFormatTag: 1, // PCM
@@ -248,13 +327,12 @@ impl Source {
         }
     }
 
-    fn pull(&mut self) {
+    /// An error means that this stream will never give sound again.
+    fn pull(&mut self) -> Result<()> {
         unsafe {
-            while self.capture.GetNextPacketSize().is_ok_and(|n| n > 0) {
+            while self.capture.GetNextPacketSize()? > 0 {
                 let (mut data, mut frames, mut flags) = (std::ptr::null_mut(), 0, 0);
-                if self.capture.GetBuffer(&mut data, &mut frames, &mut flags, None, None).is_err() {
-                    break;
-                }
+                self.capture.GetBuffer(&mut data, &mut frames, &mut flags, None, None)?;
                 let n = frames as usize * 2;
                 if flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0 {
                     self.queue.extend(std::iter::repeat_n(0, n));
@@ -267,6 +345,7 @@ impl Source {
         // Never let a clock difference build up more than half a second of delay.
         let extra = self.queue.len().saturating_sub(RATE as usize);
         self.queue.drain(..extra & !1);
+        Ok(())
     }
 }
 
@@ -454,6 +533,7 @@ fn capture(
         ));
     }
     let mut epoch = 0u32; // changes with the video's size
+    let mut earlier: Vec<(u32, Kind)> = Vec::new(); // the sizes before it that are still in the buffer
     let mut resizing: Option<((u32, u32), Instant)> = None; // a new size, and since when
     // Game first by default: when the card is full, the recording drops frames, not the game.
     let (card, thread) =
@@ -475,17 +555,10 @@ fn capture(
         unsafe { GetWindowThreadProcessId(config.window as _, &mut id) };
         id
     });
-    let mut sources: Vec<(Source, bool)> = [(config.sound, true), (config.mic, false)]
+    let mut ears: Vec<Ear> = [(config.sound, true), (config.mic, false)]
         .into_iter()
         .filter(|s| s.0)
-        .filter_map(|(_, loopback)| match Source::open(loopback, owner.filter(|_| loopback)) {
-            Ok(s) => Some((s, loopback)),
-            Err(e) => {
-                let what = if loopback { "computer sound" } else { "the microphone" };
-                report(Event::Failed(format!("Recording without {what}: {}", e.message())));
-                None
-            }
-        })
+        .map(|(_, loopback)| Ear::new(loopback, owner.filter(|_| loopback)))
         .collect();
     let with_audio = config.sound || config.mic;
     let separate = config.separate_mic && config.mic;
@@ -535,8 +608,10 @@ fn capture(
         if cfg!(test) && std::env::var_os("BENCH").is_some() {
             changed = true;
         }
-        for (s, _) in &mut sources {
-            s.pull();
+        for ear in &mut ears {
+            if ear.pull() {
+                report(Event::Silent(if ear.loopback { "computer sound" } else { "microphone" }));
+            }
         }
         // Count the ticks that have passed; the sound follows the same clock.
         let mut due = 0;
@@ -564,6 +639,8 @@ fn capture(
                     p.epoch = epoch;
                     ring.video.push_back(p);
                 }
+                earlier.retain(|(e, _)| ring.video.iter().any(|p| p.epoch == *e));
+                earlier.push((epoch, Kind(video.output_type()?)));
                 (width, height) = size;
                 format = Format { width, height, fps, bitrate: bitrate(height, fps, quality) };
                 screen.set_size(size)?;
@@ -630,19 +707,19 @@ fn capture(
                 let target = frames * RATE as u64 / fps as u64;
                 let n = (target - samples) as usize;
                 {
-                    let mut queues: Vec<(&mut VecDeque<i16>, u32)> = sources
+                    let mut queues: Vec<(&mut VecDeque<i16>, u32)> = ears
                         .iter_mut()
-                        .filter(|(_, loopback)| !separate || *loopback)
-                        .map(|(s, loopback)| (&mut s.queue, if *loopback { GAME_VOLUME.load(Relaxed) } else { mic_volume() }))
+                        .filter(|e| !separate || e.loopback)
+                        .filter_map(|e| Some((&mut e.source.as_mut()?.queue, if e.loopback { GAME_VOLUME.load(Relaxed) } else { mic_volume() })))
                         .collect();
                     mix(&mut queues, n, &mut mixed);
                 }
                 sound.encode(&mixed, samples, &mut sounds)?;
                 if let Some(mic_sound) = &mut mic_sound {
-                    let mut queues: Vec<(&mut VecDeque<i16>, u32)> = sources
+                    let mut queues: Vec<(&mut VecDeque<i16>, u32)> = ears
                         .iter_mut()
-                        .filter(|(_, loopback)| !*loopback)
-                        .map(|(s, _)| (&mut s.queue, mic_volume()))
+                        .filter(|e| !e.loopback)
+                        .filter_map(|e| Some((&mut e.source.as_mut()?.queue, mic_volume())))
                         .collect();
                     mix(&mut queues, n, &mut mic_mixed);
                     mic_sound.encode(&mic_mixed, samples, &mut mic_sounds)?;
@@ -701,27 +778,39 @@ fn capture(
             *session = Some((muxer, out));
         }
         if playable && let Some(name) = clip.take() {
-            let (mut pictures, audio, mic) = ring.last(now, keep);
-            let mut from = pictures.first().map_or(0, |p| p.time);
-            if config.exact && from < now - keep {
-                from = now - keep;
-                hurry(&mut pictures, from, frame_time);
-            }
-            let kinds = (
-                Kind(video.output_type()?),
-                sound.as_ref().map(Audio::output_type).transpose()?.map(Kind),
-                mic_sound.as_ref().map(Audio::output_type).transpose()?.map(Kind),
-            );
+            let sound = sound.as_ref().map(Audio::output_type).transpose()?;
+            let mic_sound = mic_sound.as_ref().map(Audio::output_type).transpose()?;
             let out = folder.join(media::file_name(&name, "Clip"));
+            let parts = ring.last(now, keep);
+            let several = parts.len() > 1;
+            let mut files = Vec::new();
+            for (i, mut part) in parts.into_iter().enumerate() {
+                let kind = match earlier.iter().find(|k| k.0 == part.epoch) {
+                    Some((_, kind)) => kind.0.clone(),
+                    None => video.output_type()?,
+                };
+                let mut from = part.video.first().map_or(0, |p| p.time);
+                if config.exact && from < now - keep {
+                    from = now - keep;
+                    hurry(&mut part.video, from, frame_time);
+                }
+                let mut out = out.clone();
+                if several {
+                    out.set_file_name(format!("{}_part{}.mp4", out.file_stem().unwrap_or_default().to_string_lossy(), i + 1));
+                }
+                files.push((part, (Kind(kind), sound.clone().map(Kind), mic_sound.clone().map(Kind)), from, out));
+            }
             let report = report.clone();
             // Off the capture thread, and behind the game in the scheduler's queue.
             saving.push(std::thread::spawn(move || {
                 unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
-                match save(pictures, &audio, &mic, &kinds, from, now, &out) {
-                    Ok(()) => report(Event::Saved(out)),
-                    Err(e) => {
-                        let _ = std::fs::remove_file(&out); // unfinished, it would not play
-                        report(Event::Failed(format!("Could not save the video: {}", e.message())));
+                for (part, kinds, from, out) in files {
+                    match save(part.video, &part.audio, &part.mic, &kinds, from, part.end, &out) {
+                        Ok(()) => report(Event::Saved(out)),
+                        Err(e) => {
+                            let _ = std::fs::remove_file(&out); // unfinished, it would not play
+                            report(Event::Failed(format!("Could not save the video: {}", e.message())));
+                        }
                     }
                 }
             }));
@@ -1017,7 +1106,6 @@ pub fn cpu_seconds() -> f64 {
 #[cfg(test)]
 mod live {
     use super::*;
-    use std::sync::Arc;
 
     fn pick_window() -> isize {
         std::env::var("WINDOW").ok().and_then(|v| v.parse().ok()).unwrap_or(0)
@@ -1029,6 +1117,104 @@ mod live {
             let mut m: PROCESS_MEMORY_COUNTERS_EX = std::mem::zeroed();
             K32GetProcessMemoryInfo(GetCurrentProcess(), (&raw mut m).cast(), size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32);
             m.PrivateUsage / 1_000_000
+        }
+    }
+
+    /// A clip that spans a change of the window's size keeps what came before it, in a file of its own.
+    #[test]
+    #[ignore]
+    fn a_resized_window_gives_one_file_for_each_size() {
+        use windows_sys::Win32::{Foundation::RECT, Graphics::Gdi::*, UI::WindowsAndMessaging::*};
+        let (send, get) = channel();
+        std::thread::spawn(move || unsafe {
+            let class = crate::gfx::wide("STATIC");
+            let none = std::ptr::null_mut();
+            let window = CreateWindowExW(
+                0, class.as_ptr(), class.as_ptr(), WS_OVERLAPPEDWINDOW, 0, 0, 800, 600, none, none, none, std::ptr::null(),
+            );
+            SetWindowPos(window, HWND_BOTTOM, 0, 0, 800, 600, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            send.send(window as isize).unwrap();
+            for i in (0u32..256).cycle() {
+                let mut msg = std::mem::zeroed();
+                while PeekMessageW(&mut msg, none, 0, 0, PM_REMOVE) != 0 {
+                    DispatchMessageW(&msg);
+                }
+                let (dc, brush) = (GetDC(window), CreateSolidBrush(i));
+                FillRect(dc, &RECT { left: 0, top: 0, right: 2000, bottom: 2000 }, brush);
+                DeleteObject(brush);
+                ReleaseDC(window, dc);
+                DwmFlush();
+            }
+        });
+        let window = get.recv().unwrap();
+        crate::gfx::gdiplus_start();
+        media::startup().unwrap();
+        let out = std::env::temp_dir().join(format!("screenrust-resize-{}", std::process::id()));
+        let config = Config { resolution: 3, rate: 2, sound: true, mic: false, keep: 10, exact: true, favor_recording: false, monitor: 0, window, app_sound: false, codec: 0, quality: 1, separate_mic: false, border: true };
+        let (send, saved) = channel();
+        let recorder = Recorder::start(config, out.clone(), move |e| {
+            let _ = send.send(match e {
+                Event::Saved(p) => Ok(p),
+                Event::Failed(m) | Event::Warning(m) => Err(m),
+                Event::Silent(what) => Err(what.to_string()),
+            });
+        });
+        std::thread::sleep(Duration::from_secs(12));
+        unsafe { SetWindowPos(window as _, HWND_BOTTOM, 0, 0, 1000, 500, SWP_NOACTIVATE) };
+        std::thread::sleep(Duration::from_secs(4));
+        recorder.send(Command::Clip("Test".into()));
+        std::thread::sleep(Duration::from_secs(2));
+        drop(recorder);
+        let files: Vec<PathBuf> = saved.try_iter().map(|r| r.unwrap()).collect();
+        assert_eq!(files.len(), 2, "{files:?}");
+        let about = |f: &PathBuf| (media::size(f).unwrap(), media::duration(f).unwrap(), media::has_audio(f));
+        let (first, second) = (about(&files[0]), about(&files[1]));
+        println!("{first:?} then {second:?}, {:?}", files[1].file_name());
+        assert!(first.0 != second.0 && first.2 && second.2);
+        assert!((first.1 + second.1 - 10.0).abs() < 0.3 && first.1 > 5.0);
+        std::fs::remove_dir_all(out).unwrap();
+    }
+
+    /// A device that another program takes over, or that is unplugged, ends the stream.
+    /// Uses an output that is not the default, so nothing that plays is disturbed.
+    #[test]
+    #[ignore]
+    fn sound_comes_back_after_its_device_was_lost() {
+        let wait = |ear: &mut Ear, done: &dyn Fn(&Ear, bool) -> bool| {
+            let began = Instant::now();
+            while began.elapsed() < Duration::from_secs(5) {
+                let gone = ear.pull();
+                if done(ear, gone) {
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(16));
+            }
+            false
+        };
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let all: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).unwrap();
+            let main = device_id(&default_device(true).unwrap()).unwrap();
+            let list = all.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE).unwrap();
+            let spare = (0..list.GetCount().unwrap())
+                .map(|i| list.Item(i).unwrap())
+                .find(|d| device_id(d).unwrap() != main)
+                .expect("a second sound output");
+            *TEST_DEVICE.lock().unwrap() = Some(device_id(&spare).unwrap());
+            let mut ear = Ear::new(true, None);
+            assert!(wait(&mut ear, &|e, _| e.source.is_some()), "opened");
+            let taker: IAudioClient = spare.Activate(CLSCTX_ALL, None).unwrap();
+            let format = WAVEFORMATEX { wFormatTag: 1, nChannels: 2, nSamplesPerSec: RATE, nAvgBytesPerSec: RATE * 4, nBlockAlign: 4, wBitsPerSample: 16, cbSize: 0 };
+            taker.Initialize(AUDCLNT_SHAREMODE_EXCLUSIVE, 0, 1_000_000, 0, &format, None).unwrap();
+            taker.Start().unwrap();
+            assert!(wait(&mut ear, &|_, gone| gone), "said once that it is gone");
+            assert!(ear.source.is_none());
+            drop(taker);
+            assert!(wait(&mut ear, &|e, _| e.source.is_some()), "opened again");
+            // The default changes: it follows.
+            let before = ear.source.as_ref().unwrap().client.as_raw();
+            *TEST_DEVICE.lock().unwrap() = None;
+            assert!(wait(&mut ear, &|e, _| e.source.as_ref().is_some_and(|s| s.client.as_raw() != before)), "followed the default");
         }
     }
 
@@ -1047,7 +1233,7 @@ mod live {
             seen.lock().unwrap().push(match e {
                 Event::Saved(p) => Ok(p),
                 Event::Failed(m) => Err(m),
-                Event::Warning(_) => return, // a note, not a result
+                Event::Warning(_) | Event::Silent(_) => return, // a note, not a result
             });
         });
         std::thread::sleep(Duration::from_secs(16));

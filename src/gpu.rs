@@ -1,17 +1,17 @@
 //! Screen or single-window capture that stays on the graphics card: copy, draw the pointer, scale and
 //! convert to NV12 with the card's video processor. Only the small finished frame is read
 //! back. Cards without a video processor use the CPU path instead.
-use crate::pointer::Pointer;
+use crate::{pointer::Pointer, shader};
 use std::mem::ManuallyDrop;
 use windows::{
-    Graphics::Capture::{Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession},
+    Graphics::Capture::{Direct3D11CaptureFrame, Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession},
     Graphics::DirectX::{Direct3D11::IDirect3DDevice, DirectXPixelFormat},
     Win32::Foundation::HWND,
     Win32::Media::MediaFoundation::{IMFDXGIDeviceManager, MFCreateDXGIDeviceManager},
     Win32::System::WinRT::Direct3D11::{CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess},
     Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop,
     Win32::Foundation::{BOOL, HMODULE, RECT},
-    Win32::Graphics::{Direct3D::D3D_DRIVER_TYPE_UNKNOWN, Direct3D11::*, Dxgi::Common::*, Dxgi::*},
+    Win32::Graphics::{Direct3D::{D3D_DRIVER_TYPE_UNKNOWN, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST}, Direct3D11::*, Dxgi::Common::*, Dxgi::*},
     core::{Interface, Result, factory},
 };
 use windows_sys::Win32::{Graphics::Gdi::*, UI::WindowsAndMessaging::*};
@@ -50,12 +50,84 @@ pub fn monitors() -> Vec<Monitor> {
         .collect()
 }
 
+/// Brightness and colour of an NV12 picture from the captured one (BT.709, video range).
+const LUMA: &str = "
+Texture2D image : register(t0);
+float4 main(float4 p : SV_Position) : SV_Target {
+    return dot(image.Load(int3(p.xy, 0)).rgb, float3(0.1826, 0.6142, 0.0620)) + 16.0 / 255;
+}";
+const CHROMA: &str = "
+Texture2D image : register(t0);
+float4 main(float4 p : SV_Position) : SV_Target {
+    int3 at = int3(int2(p.xy) * 2, 0);
+    float3 c = (image.Load(at).rgb + image.Load(at + int3(1, 0, 0)).rgb + image.Load(at + int3(0, 1, 0)).rgb + image.Load(at + int3(1, 1, 0)).rgb) / 4;
+    return float4(dot(c, float3(-0.1006, -0.3386, 0.4392)), dot(c, float3(0.4392, -0.3989, -0.0403)), 0, 0) + 128.0 / 255;
+}";
+
+/// Converts a picture that keeps its size. Measured on a GeForce GT 720: 9% of the card for 60
+/// pictures of 1080p a second, where the video processor takes 16%.
+struct Shades {
+    vertex: ID3D11VertexShader,
+    luma: ID3D11PixelShader,
+    chroma: ID3D11PixelShader,
+}
+
+impl Shades {
+    fn new(device: &ID3D11Device) -> Result<Shades> {
+        let empty = windows::core::Error::empty;
+        let (mut vertex, mut luma, mut chroma) = (None, None, None);
+        unsafe {
+            device.CreateVertexShader(&shader::compile(shader::FULL_SCREEN, "vs_4_0")?, None, Some(&mut vertex))?;
+            device.CreatePixelShader(&shader::compile(LUMA, "ps_4_0")?, None, Some(&mut luma))?;
+            device.CreatePixelShader(&shader::compile(CHROMA, "ps_4_0")?, None, Some(&mut chroma))?;
+        }
+        Ok(Shades { vertex: vertex.ok_or_else(empty)?, luma: luma.ok_or_else(empty)?, chroma: chroma.ok_or_else(empty)? })
+    }
+
+    /// Everything that a card may refuse comes before the first thing drawn.
+    fn draw(
+        &self, device: &ID3D11Device, context: &ID3D11DeviceContext, picture: &ID3D11Texture2D, target: &ID3D11Texture2D,
+        (width, height): (u32, u32),
+    ) -> Result<()> {
+        let plane = |format| {
+            let desc = D3D11_RENDER_TARGET_VIEW_DESC {
+                Format: format,
+                ViewDimension: D3D11_RTV_DIMENSION_TEXTURE2D,
+                Anonymous: D3D11_RENDER_TARGET_VIEW_DESC_0 { Texture2D: D3D11_TEX2D_RTV { MipSlice: 0 } },
+            };
+            let mut view = None;
+            unsafe { device.CreateRenderTargetView(target, Some(&desc), Some(&mut view)) }.map(|()| view)
+        };
+        let planes = [(plane(DXGI_FORMAT_R8_UNORM)?, &self.luma, 1.0), (plane(DXGI_FORMAT_R8G8_UNORM)?, &self.chroma, 2.0)];
+        let mut image = None;
+        unsafe {
+            device.CreateShaderResourceView(picture, None, Some(&mut image))?;
+            context.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            context.VSSetShader(&self.vertex, None);
+            context.OMSetBlendState(None, None, u32::MAX); // the pointer blends
+            for (plane, shader, part) in planes {
+                // The target first: the picture may still be bound as one, from the pointer.
+                context.OMSetRenderTargets(Some(&[plane]), None);
+                context.PSSetShaderResources(0, Some(&[image.clone()]));
+                context.RSSetViewports(Some(&[D3D11_VIEWPORT {
+                    Width: width as f32 / part, Height: height as f32 / part, MaxDepth: 1.0, ..Default::default()
+                }]));
+                context.PSSetShader(shader, None);
+                context.Draw(3, 0);
+            }
+            context.OMSetRenderTargets(None, None);
+            context.PSSetShaderResources(0, Some(&[None]));
+        }
+        Ok(())
+    }
+}
+
 struct Processor {
     video: ID3D11VideoContext,
     processor: ID3D11VideoProcessor,
-    plain: ID3D11VideoProcessorInputView,  // the captured picture as it is
     brush: ID3D11RenderTargetView, // paints on the captured picture
     pointer: Pointer,
+    shades: Option<Shades>, // None: this card leaves it to the video processor
     enumerator: ID3D11VideoProcessorEnumerator,
     under: ID3D11Texture2D, // what the pointer covers, put back after each frame
     output: ID3D11Texture2D,
@@ -95,6 +167,13 @@ pub fn windows_11() -> bool {
 
 /// Current size of a window as it would be captured.
 pub fn window_size(window: isize) -> Result<(u32, u32)> {
+    // The capture's own size counts the invisible borders, which its pictures leave out: the video
+    // would be a little too large, and every picture stretched to fill it.
+    if unsafe { IsIconic(window as _) } == 0
+        && let Some((left, top, right, bottom)) = visible_rect(window)
+    {
+        return Ok(((right - left).max(2) as u32, (bottom - top).max(2) as u32));
+    }
     let size = capture_item(window)?.Size()?;
     Ok((size.Width.max(2) as u32, size.Height.max(2) as u32))
 }
@@ -145,6 +224,9 @@ pub struct Screen {
     canvas: (u32, u32),  // size of `latest`
     content: (u32, u32), // the part of it that holds the picture
     latest: ID3D11Texture2D, // last captured image, on the card
+    /// The last frame of a window, read where it is. Measured on a small card: copying each one
+    /// was half of the recorder's 3D load.
+    held: Option<(Direct3D11CaptureFrame, ID3D11Texture2D)>,
     processor: Option<Processor>,
     size: (u32, u32), // of the video
     fps: u32,
@@ -187,8 +269,27 @@ fn output_view(
     view.ok_or_else(windows::core::Error::empty)
 }
 
+fn input_view(
+    device: &ID3D11Device, enumerator: &ID3D11VideoProcessorEnumerator, picture: &ID3D11Texture2D,
+) -> Result<ID3D11VideoProcessorInputView> {
+    let desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
+        FourCC: 0,
+        ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
+        Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 { Texture2D: D3D11_TEX2D_VPIV { MipSlice: 0, ArraySlice: 0 } },
+    };
+    let mut view = None;
+    unsafe {
+        let video: ID3D11VideoDevice = device.cast()?;
+        video.CreateVideoProcessorInputView(picture, enumerator, &desc, Some(&mut view))?;
+    }
+    view.ok_or_else(windows::core::Error::empty)
+}
+
 impl Drop for Screen {
     fn drop(&mut self) {
+        if let Some((frame, _)) = self.held.take() {
+            let _ = frame.Close();
+        }
         if let Feed::Window { pool, session } = &self.feed {
             let _ = session.Close();
             let _ = pool.Close();
@@ -223,13 +324,7 @@ impl Processor {
             };
             let enumerator = video_device.CreateVideoProcessorEnumerator(&content)?;
             let processor = video_device.CreateVideoProcessor(&enumerator, 0)?;
-            let mut plain = None;
-            let input_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
-                FourCC: 0,
-                ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
-                Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 { Texture2D: D3D11_TEX2D_VPIV { MipSlice: 0, ArraySlice: 0 } },
-            };
-            video_device.CreateVideoProcessorInputView(latest, &enumerator, &input_desc, Some(&mut plain))?;
+            input_view(device, &enumerator, latest)?; // a card that cannot read it uses the processor instead
             // RGB in at full range; BT.709 out at video range (matrix bit 2, range bits 4-5).
             video.VideoProcessorSetStreamColorSpace(&processor, 0, &D3D11_VIDEO_PROCESSOR_COLOR_SPACE { _bitfield: 0 });
             video.VideoProcessorSetOutputColorSpace(&processor, &D3D11_VIDEO_PROCESSOR_COLOR_SPACE { _bitfield: 4 | 1 << 4 });
@@ -237,9 +332,9 @@ impl Processor {
             Ok(Processor {
                 video,
                 processor,
-                plain: plain.ok_or_else(empty)?,
                 brush: brush.ok_or_else(empty)?,
                 pointer: Pointer::new(device)?,
+                shades: Shades::new(device).ok(),
                 enumerator,
                 under,
                 output,
@@ -318,8 +413,9 @@ impl Screen {
             let dxgi: IDXGIDevice = device.cast()?;
             let shared: IDirect3DDevice = unsafe { CreateDirect3D11DeviceFromDXGIDevice(&dxgi)? }.cast()?;
             let room = windows::Graphics::SizeInt32 { Width: canvas.0 as i32, Height: canvas.1 as i32 };
+            // One of the three is always held (see `held`). With two, only every other frame arrived.
             let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
-                &shared, DirectXPixelFormat::B8G8R8A8UIntNormalized, 2, room,
+                &shared, DirectXPixelFormat::B8G8R8A8UIntNormalized, 3, room,
             )?;
             let session = pool.CreateCaptureSession(&item)?;
             // The yellow border is only a hint; Windows 11 can drop it, Windows 10 cannot.
@@ -327,7 +423,7 @@ impl Screen {
             session.StartCapture()?;
             Feed::Window { pool, session }
         };
-        let bind = D3D11_BIND_RENDER_TARGET.0 as u32;
+        let bind = (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32;
         let latest = texture(&device, canvas, DXGI_FORMAT_B8G8R8A8_UNORM, D3D11_USAGE_DEFAULT, bind, 0, 0)?;
         let processor = Processor::new(&device, &context, &latest, canvas, size, fps).ok();
         if processor.is_none() && window != 0 {
@@ -337,7 +433,7 @@ impl Screen {
             ));
         }
         let mut screen =
-            Screen { device, context, output_index, monitor, feed, canvas, content, latest, processor, size, fps, pointer: (0, 0, 0), crop };
+            Screen { device, context, output_index, monitor, feed, canvas, content, latest, held: None, processor, size, fps, pointer: (0, 0, 0), crop };
         if matches!(screen.feed, Feed::Desktop(_)) {
             screen.connect()?;
         }
@@ -385,8 +481,12 @@ impl Screen {
         let mut cursor: CURSORINFO = unsafe { std::mem::zeroed() };
         cursor.cbSize = size_of::<CURSORINFO>() as u32;
         unsafe { GetCursorInfo(&mut cursor) };
-        let shape = if cursor.flags == CURSOR_SHOWING { cursor.hCursor as isize } else { 0 };
-        let now = (shape, cursor.ptScreenPos.x, cursor.ptScreenPos.y);
+        let (x, y, m) = (cursor.ptScreenPos.x, cursor.ptScreenPos.y, &self.monitor);
+        // A hidden pointer, or one on another screen, changes nothing here. The margin is for its picture.
+        let seen = cursor.flags == CURSOR_SHOWING
+            && (m.left - 256..m.left + m.width as i32 + 256).contains(&x)
+            && (m.top - 256..m.top + m.height as i32 + 256).contains(&y);
+        let now = if seen { (cursor.hCursor as isize, x, y) } else { (0, 0, 0) };
         std::mem::replace(&mut self.pointer, now) != now
     }
 
@@ -414,7 +514,7 @@ impl Screen {
             // A minimised window sends nothing, so the last picture repeats.
             Feed::Window { pool, .. } => {
                 let Ok(frame) = pool.TryGetNextFrame() else { return false };
-                let copied = (|| -> Result<(u32, u32)> {
+                let read = (|| -> Result<((u32, u32), ID3D11Texture2D)> {
                     let size = frame.ContentSize()?;
                     let access: IDirect3DDxgiInterfaceAccess = frame.Surface()?.cast()?;
                     let image: ID3D11Texture2D = unsafe { access.GetInterface()? };
@@ -422,16 +522,17 @@ impl Screen {
                         (size.Width.max(2) as u32).min(self.canvas.0),
                         (size.Height.max(2) as u32).min(self.canvas.1),
                     );
-                    let part = D3D11_BOX { left: 0, top: 0, front: 0, right: used.0, bottom: used.1, back: 1 };
-                    unsafe { self.context.CopySubresourceRegion(&self.latest, 0, 0, 0, 0, &image, 0, Some(&part)) };
-                    Ok(used)
+                    Ok((used, image))
                 })();
-                let fresh = copied.is_ok();
-                if let Ok(used) = copied {
-                    self.content = used;
+                let Ok((used, image)) = read else {
+                    let _ = frame.Close();
+                    return false;
+                };
+                self.content = used;
+                if let Some((old, _)) = self.held.replace((frame, image)) {
+                    let _ = old.Close();
                 }
-                let _ = frame.Close();
-                fresh
+                true
             }
             Feed::Desktop(duplication) => {
                 if let Some(window) = self.crop {
@@ -481,7 +582,7 @@ impl Screen {
     pub fn draw(&mut self, target: &ID3D11Texture2D) -> Result<()> {
         let p = self.processor.as_mut().ok_or_else(windows::core::Error::empty)?;
         unsafe {
-            let view = output_view(&self.device, &p.enumerator, target)?;
+            let picture = self.held.as_ref().map_or(&self.latest, |h| &h.1);
             let mut covered = None;
             if let Feed::Desktop(_) = self.feed {
                 // A game that hides the pointer costs no copy at all.
@@ -510,13 +611,25 @@ impl Screen {
                 p.video.VideoProcessorSetStreamDestRect(&p.processor, 0, BOOL(1), Some(&RECT { left, top, right, bottom }));
             }
 
-            let mut stream = D3D11_VIDEO_PROCESSOR_STREAM {
-                Enable: BOOL(1),
-                pInputSurface: ManuallyDrop::new(Some(p.plain.clone())),
-                ..Default::default()
+            // shortcut: resizing, and a window cut out of the screen, take the video processor; shaders
+            // for those need a filter and an offset.
+            let same = self.crop.is_none() && (self.content.0 & !1, self.content.1 & !1) == self.size;
+            let shaded = same && p.shades.as_ref().is_some_and(|s| s.draw(&self.device, &self.context, picture, target, self.size).is_ok());
+            if same && !shaded {
+                p.shades = None; // refused once, refused always
+            }
+            let convert = || {
+                let view = output_view(&self.device, &p.enumerator, target)?;
+                let mut stream = D3D11_VIDEO_PROCESSOR_STREAM {
+                    Enable: BOOL(1),
+                    pInputSurface: ManuallyDrop::new(Some(input_view(&self.device, &p.enumerator, picture)?)),
+                    ..Default::default()
+                };
+                let done = p.video.VideoProcessorBlt(&p.processor, &view, 0, std::slice::from_ref(&stream));
+                ManuallyDrop::drop(&mut stream.pInputSurface);
+                done
             };
-            let done = p.video.VideoProcessorBlt(&p.processor, &view, 0, std::slice::from_ref(&stream));
-            ManuallyDrop::drop(&mut stream.pInputSurface);
+            let done = if shaded { Ok(()) } else { convert() };
             if let Some(part) = covered {
                 let back = D3D11_BOX { left: 0, top: 0, front: 0, right: part.right - part.left, bottom: part.bottom - part.top, back: 1 };
                 self.context.CopySubresourceRegion(&self.latest, 0, part.left, part.top, 0, &p.under, 0, Some(&back));
@@ -624,6 +737,37 @@ mod tests {
         assert_eq!((part.right, part.bottom), size);
         p.pointer.draw(&screen.context, &p.brush, at);
         assert!(pixels(&screen) != clean, "the pointer was not painted");
+    }
+
+    /// Needs a graphics card. A clip must not change colour with the way it was converted.
+    #[test]
+    #[ignore]
+    fn shaders_give_the_colours_of_the_video_processor() {
+        use super::*;
+        let mut screen = Screen::new(0, 0, (1280, 720), 60).unwrap();
+        let size = (screen.monitor.width & !1, screen.monitor.height & !1);
+        screen.set_size(size).unwrap();
+        let (width, height) = (size.0 as usize, size.1 as usize);
+        let row = screen.monitor.width as usize;
+        // Flat squares of many colours, and a soft ramp.
+        let mut picture = vec![255u8; row * screen.monitor.height as usize * 4];
+        for (i, p) in picture.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let (x, y) = (i % row, i / row);
+            let square = x / 40 + y / 40 * 48;
+            *p = if y < height / 2 { [(square * 85) as u8, (square / 4 * 85) as u8, (square / 16 * 85) as u8, 255] } else { [(x / 8) as u8, (y / 5) as u8, ((x + y) / 12) as u8, 255] };
+        }
+        unsafe { screen.context.UpdateSubresource(&screen.latest, 0, None, picture.as_ptr().cast(), row as u32 * 4, 0) };
+        let (mut new, mut old) = (Vec::new(), Vec::new());
+        screen.nv12(&mut new).unwrap();
+        assert!(screen.processor.as_mut().unwrap().shades.take().is_some(), "this card cannot run the shaders");
+        screen.nv12(&mut old).unwrap();
+        let apart = |part: std::ops::Range<usize>| {
+            let all = new[part.clone()].iter().zip(&old[part.clone()]).map(|(a, b)| a.abs_diff(*b) as u64);
+            all.sum::<u64>() as f64 / part.len() as f64
+        };
+        let (luma, chroma) = (apart(0..width * height), apart(width * height..new.len()));
+        println!("mean difference: brightness {luma:.2}, colour {chroma:.2} (of 255)");
+        assert!(luma < 1.0 && chroma < 1.5);
     }
 
     #[test]

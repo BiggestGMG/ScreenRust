@@ -194,6 +194,7 @@ fn game_frame_rate_while_saving_a_clip() {
         let _ = send.send(match e {
             Event::Saved(p) => Ok(p),
             Event::Failed(m) | Event::Warning(m) => Err(m),
+            Event::Silent(what) => Err(what.to_string()),
         });
     });
     game.run(18); // fill the replay buffer

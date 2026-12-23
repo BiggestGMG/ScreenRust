@@ -1936,6 +1936,10 @@ pub fn handle(message: Message) {
         Message::Recorder(Event::Warning(text)) => {
             crate::message(&text, MB_ICONWARNING);
         }
+        Message::Recorder(Event::Silent(what)) => {
+            let dpi = app(|a| a.scale);
+            popup::show(unsafe { GetForegroundWindow() }, &format!("No {what}. Trying again."), dpi);
+        }
         Message::Recorder(Event::Failed(text)) => {
             // A dead recorder means the switches must not claim it is still on.
             let dead = app(|a| !a.video.recorder.as_ref().is_some_and(Recorder::alive));
