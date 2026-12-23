@@ -1,6 +1,6 @@
 [package]
 name = "screenrust"
-version = "15.10.0"
+version = "16.0.0"
 edition = "2024"
 
 [dependencies]

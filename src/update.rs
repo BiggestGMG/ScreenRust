@@ -9,7 +9,7 @@ pub const WM_UPDATE: u32 = WM_APP + 8;
 /// Posted when the new exe is downloaded: lParam owns a `Box<Result<PathBuf, String>>`.
 pub const WM_UPDATED: u32 = WM_APP + 9;
 
-pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const VERSION: &str = concat!(env!("CARGO_PKG_VERSION_MAJOR"), ".", env!("CARGO_PKG_VERSION_MINOR"));
 const HOME: &str = "https://github.com/BiggestGMG/ScreenRust/releases/download/";
 const API: &str = "https://api.github.com/repos/BiggestGMG/ScreenRust/releases/latest";
 
