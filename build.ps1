@@ -5,4 +5,4 @@ cargo build --release --target-dir target\v15 --config "build.rustflags=['--rema
 if (-not $?) { exit 1 }
 python tools\set_icon.py target\v15\release\screenrust.exe
 if (-not $?) { exit 1 }
-Copy-Item target\v15\release\screenrust.exe ScreenRust15.exe
+Copy-Item target\v15\release\screenrust.exe ScreenRust.exe
