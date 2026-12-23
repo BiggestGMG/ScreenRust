@@ -151,7 +151,6 @@ const AUTO_UPDATE: i32 = 244;
 const SEARCH: i32 = 245;
 const SORT: i32 = 246;
 const VOLUME: i32 = 247;
-const SPEED: i32 = 248;
 const STEP: i32 = 249;
 const COUNTDOWN: i32 = 250;
 const TRIM_SOUND: i32 = 252;
@@ -196,7 +195,6 @@ pub struct App {
     saved_style: u32,     // window style before fullscreen
     saved_place: Option<WINDOWPLACEMENT>, // where the window was before fullscreen
     pub volume: u32,      // player volume, percent
-    pub speed: f32,       // player speed
 }
 
 impl App {
@@ -254,7 +252,7 @@ fn new_app() -> App {
         colors: [3, 0, 5, 3], sizes: [2, 2, 3, 2], shape: ShapeKind::Rect, fill: None, selected: None,
         cropping: None, guide: None, zoom: None, pan: (0, 0), drag: Drag::None, dirty: false,
         auto_path: None, busy: false, from_shortcut: false, was_visible: true, snip: None, video: video::State::default(), rebinding: 0,
-        fullscreen: false, saved_style: 0, saved_place: None, volume: 100, speed: 1.0,
+        fullscreen: false, saved_style: 0, saved_place: None, volume: 100,
     }
 }
 
@@ -614,10 +612,11 @@ fn page(a: &App) -> Page {
     if !a.settings.video && a.video.gallery {
         return Page::Gallery;
     }
-    match (a.settings.video, a.video.trim.is_some()) {
+    match (a.settings.video, a.video.trim.as_ref().map(|t| t.trimming)) {
         (false, _) => Page::Shots,
-        (true, false) => Page::Video,
-        (true, true) => Page::Trim,
+        (true, None) => Page::Video,
+        (true, Some(false)) => Page::Watch,
+        (true, Some(true)) => Page::Trim,
     }
 }
 
@@ -770,7 +769,6 @@ fn label(id: i32) -> String {
         GIF => "GIF".into(),
         CAPTION => "Caption".into(),
         VOLUME => format!("{}%", a.volume),
-        SPEED => format!("{}x", a.speed),
         STEP => "Step".into(),
         TRIM_SAVE => "Save trimmed".into(),
         TRIM_CUT => "Cut out".into(),
@@ -1468,6 +1466,7 @@ fn command(id: i32) {
         }
         DELETE => video::delete(),
         VIDEO_FOLDER => video::open_folder(),
+        TRIM => video::start_trim(),
         TRIM_CANCEL => video::close_trim(),
         TRIM_SAVE => video::save_trim(),
         TRIM_CUT => video::cut_out(),
@@ -1477,7 +1476,6 @@ fn command(id: i32) {
         GIF => video::export_gif(),
         CAPTION => video::caption_menu(),
         VOLUME => video::cycle_volume(),
-        SPEED => video::cycle_speed(),
         STEP => video::step_frame(),
         UPLOAD => {
             let discord = if library::discord_webhook().is_some() {
@@ -2254,7 +2252,7 @@ mod preview {
                         TAB_SHOTS => "Screenshot", TAB_VIDEO => "Video", REC => "Record", REPLAY => "Replay",
                         LENGTH => "Clip 30 s", RESOLUTION => "720p", RATE => "30 fps", SOUND => "Sound", MIC => "Mic", PLAY => "Watch", GALLERY => "Gallery", TARGET => "Whole screen", FILTER => "All games", RENAME => "Rename", MERGE => "Merge",
                         COPY_FILE => "Copy file", STAR => "Star", COMPRESS => "Compress", UPLOAD => "Upload",
-                        MUTE_CLIP => "Mute", TRIM_CANCEL => "Back", PLAY_PAUSE => "Play", TRIM_CUT => "Cut out", TRIM_UNDO => "Undo cut", TRIM_SOUND => "Sound", TRIM_SAVE => "Save trimmed",
+                        MUTE_CLIP => "Mute", TRIM => "Trim", TRIM_CANCEL => "Back", PLAY_PAUSE => "Play", TRIM_CUT => "Cut out", TRIM_UNDO => "Undo cut", TRIM_SOUND => "Sound", TRIM_SAVE => "Save trimmed",
                         DELETE => "Delete", VIDEO_FOLDER => "Open folder",
                         NEW => "New snip", MODE => "Rectangle", DELAY => "No delay", OPEN => "Open",
                         SAVE => "Save as", COPY => "Copy", SHARE => "Share", MORE => "More",
@@ -2262,7 +2260,7 @@ mod preview {
                         ZOOM_OUT => "-", ZOOM => "Fit", ZOOM_IN => "+", PEN => "Pen", PENCIL => "Pencil",
                         HIGHLIGHT => "Marker", ERASER => "Eraser", SHAPES => "Shapes", COLOR => "Red",
                         SIZE => "4 px", GUIDES => "Guides",
-                        SEARCH => "Search", SORT => "Newest", VOLUME => "100%", SPEED => "1x", STEP => "Step", GIF => "GIF", CAPTION => "Caption", _ => "Crop",
+                        SEARCH => "Search", SORT => "Newest", VOLUME => "100%", STEP => "Step", GIF => "GIF", CAPTION => "Caption", _ => "Crop",
                     }
     }
 

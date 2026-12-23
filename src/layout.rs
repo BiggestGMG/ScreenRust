@@ -59,15 +59,23 @@ const TRIM_HEADER: Bar = Bar {
     drop: &[],
 };
 const NO_FOOTER: Bar = Bar { lines: &[], drop: &[] };
+/// The player before Trim is pressed.
+const WATCH_FOOTER: Bar = Bar {
+    lines: &[Line {
+        left: &[(TRIM_CANCEL, 60), (0, 6), (PLAY_PAUSE, 66), (STEP, 52), (VOLUME, 60)],
+        right: &[(TRIM, 60)],
+    }],
+    drop: &[STEP, VOLUME],
+};
 const TRIM_FOOTER: Bar = Bar {
     lines: &[Line {
         left: &[
-            (TRIM_CANCEL, 60), (0, 6), (PLAY_PAUSE, 66), (STEP, 52), (SPEED, 52), (VOLUME, 60), (0, 6), (TRIM_CUT, 72),
+            (TRIM_CANCEL, 60), (0, 6), (PLAY_PAUSE, 66), (STEP, 52), (VOLUME, 60), (0, 6), (TRIM_CUT, 72),
             (TRIM_UNDO, 82), (CAPTION, 76), (GIF, 48), (0, 6), (TRIM_SOUND, 104),
         ],
         right: &[(TRIM_SAVE, 112)],
     }],
-    drop: &[STEP, SPEED, VOLUME, GIF, CAPTION, TRIM_SOUND],
+    drop: &[STEP, VOLUME, GIF, CAPTION, TRIM_SOUND],
 };
 pub const TOOLS: [i32; 9] = [PEN, PENCIL, HIGHLIGHT, ERASER, SHAPES, COLOR, SIZE, GUIDES, CROP];
 /// What can be done with the chosen clips or screenshots, in groups. Id 0 is a gap.
@@ -80,6 +88,7 @@ pub enum Page {
     Gallery,
     Shots,
     Video,
+    Watch,
     Trim,
 }
 
@@ -99,12 +108,13 @@ fn bars(page: Page) -> (&'static Bar, &'static Bar) {
         Page::Gallery => (&GALLERY_HEADER, &NO_FOOTER),
         Page::Shots => (&HEADER, &FOOTER),
         Page::Video => (&VIDEO_HEADER, &NO_FOOTER),
+        Page::Watch => (&TRIM_HEADER, &WATCH_FOOTER),
         Page::Trim => (&TRIM_HEADER, &TRIM_FOOTER),
     }
 }
 
 pub fn all_buttons() -> impl Iterator<Item = i32> {
-    let mut ids: Vec<i32> = [&HEADER, &FOOTER, &VIDEO_HEADER, &TRIM_HEADER, &TRIM_FOOTER, &GALLERY_HEADER]
+    let mut ids: Vec<i32> = [&HEADER, &FOOTER, &VIDEO_HEADER, &TRIM_HEADER, &WATCH_FOOTER, &TRIM_FOOTER, &GALLERY_HEADER]
         .into_iter()
         .flat_map(|b| b.lines)
         .flat_map(|l| l.left.iter().chain(l.right).map(|c| c.0))
@@ -206,7 +216,7 @@ pub fn compute(client: RECT, dpi: i32, page: Page) -> Layout {
         Page::Shots => rail(&mut layout, client, dpi),
         Page::Video => actions(&mut layout, client, dpi, VIDEO_ACTIONS),
         Page::Gallery => actions(&mut layout, client, dpi, GALLERY_ACTIONS),
-        Page::Trim => {}
+        Page::Watch | Page::Trim => {}
     }
     layout
 }
@@ -269,7 +279,7 @@ mod tests {
             let windows_scale = dpi.clamp(96, 192);
             for (w, h) in [(584, 380), (700, 500), (860, 600), (1100, 700), (1900, 1000)] {
                 let client = RECT { left: 0, top: 0, right: w * windows_scale / 96, bottom: h * windows_scale / 96 };
-                for page in [Page::Shots, Page::Video, Page::Trim, Page::Gallery] {
+                for page in [Page::Shots, Page::Video, Page::Watch, Page::Trim, Page::Gallery] {
                     let all = compute(client, dpi, page);
                     for (i, (a, r)) in all.buttons.iter().enumerate() {
                         let inside = r.left >= 0 && r.top >= 0 && r.right <= client.right && r.bottom <= client.bottom;
@@ -306,7 +316,7 @@ mod tests {
     #[test]
     fn wide_windows_hide_nothing() {
         let client = RECT { left: 0, top: 0, right: 1400, bottom: 800 };
-        for page in [Page::Shots, Page::Video, Page::Trim, Page::Gallery] {
+        for page in [Page::Shots, Page::Video, Page::Watch, Page::Trim, Page::Gallery] {
             let layout = compute(client, 96, page);
             assert!(layout.hidden.is_empty());
             assert_eq!(layout.top, if page == Page::Video { 82 } else { 46 });

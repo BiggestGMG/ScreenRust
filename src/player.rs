@@ -83,10 +83,6 @@ impl Player {
         let _ = unsafe { self.media.SetVolume(percent.min(100) as f32 / 100.0) };
     }
 
-    pub fn speed(&self, rate: f32) {
-        let _ = unsafe { self.media.SetRate(rate) };
-    }
-
     /// One frame forward, paused.
     pub fn step(&mut self, seconds: f64) {
         self.pause();

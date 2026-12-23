@@ -83,6 +83,15 @@ pub struct Caption {
     pub position: usize, // 0 top, 1 middle, 2 bottom
 }
 
+/// What the mouse holds on the timeline.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Grip {
+    Head, // scrubbing: the clip follows the mouse
+    From,
+    To,
+}
+
+/// The player: it opens to watch, and only after `start_trim` can it change what is kept.
 pub struct Trim {
     pub path: PathBuf,
     pub length: f64,
@@ -91,7 +100,8 @@ pub struct Trim {
     frames: Vec<Bitmap>,
     player: Option<Player>,
     at: f64,            // playback position
-    drag: Option<bool>, // Some(true) while dragging the end handle
+    drag: Option<Grip>,
+    pub trimming: bool, // the handles and the trim buttons are shown
     size: (u32, u32),   // the video's own shape
     fps: f64,           // the video's own speed, for frame steps
     cuts: Vec<(f64, f64)>, // parts to leave out, inside from..to
@@ -1207,15 +1217,14 @@ pub fn open_trim() {
             return;
         }
     };
-    let (volume, speed) = app(|a| (a.volume, a.speed));
+    let volume = app(|a| a.volume);
     player.volume(volume);
-    player.speed(speed);
     // Outside the app() borrow: opening the file is a COM call that can dispatch messages.
     let sound = media::has_audio(&path);
     app(|a| {
         a.video.trim = Some(Trim {
             path: path.clone(), length, from: 0.0, to: length,
-            frames: Vec::new(), player: Some(player), at: 0.0, drag: None, size: shape, fps, cuts: Vec::new(), captions: Vec::new(),
+            frames: Vec::new(), player: Some(player), at: 0.0, drag: None, trimming: false, size: shape, fps, cuts: Vec::new(), captions: Vec::new(),
             sound,
         })
     });
@@ -1229,9 +1238,31 @@ pub fn open_trim() {
     unsafe { SetTimer(window(), PLAY_TIMER, 100, None) };
     with_player(Player::play);
     crate::layout();
-    // The player was sized on the Video page; the Trim page has no rails.
+    // The player was sized on the Video page; the player pages have no rails.
     place_player();
     crate::redraw_all();
+}
+
+/// Show the handles and the trim buttons. There is no way back but to close the player.
+pub fn start_trim() {
+    app(|a| {
+        if let Some(t) = &mut a.video.trim {
+            t.trimming = true;
+        }
+    });
+    crate::layout();
+    place_player();
+    crate::redraw_all();
+}
+
+/// Show this time. A clip that was playing goes on from there.
+fn scrub(to: f64) {
+    with_player(|p| {
+        p.seek(to);
+        if p.playing {
+            p.play(); // it may have run off the end while the mouse held it there
+        }
+    });
 }
 
 pub fn play_pause() {
@@ -1263,9 +1294,8 @@ pub fn pause() {
     }
 }
 
-/// The steps the volume and speed buttons go through.
+/// The steps the volume button goes through.
 const VOLUME_STEPS: [u32; 5] = [0, 25, 50, 75, 100];
-const SPEED_STEPS: [f32; 5] = [0.25, 0.5, 1.0, 1.5, 2.0];
 
 /// The next value in a cycle; an unknown value starts the cycle over.
 fn cycled<T: PartialEq + Copy>(steps: &[T], now: T) -> T {
@@ -1282,15 +1312,6 @@ pub fn cycle_volume() {
     crate::redraw_button(crate::VOLUME);
 }
 
-pub fn cycle_speed() {
-    let speed = app(|a| {
-        a.speed = cycled(&SPEED_STEPS, a.speed);
-        a.speed
-    });
-    with_player(|p| p.speed(speed));
-    crate::redraw_button(crate::SPEED);
-}
-
 pub fn step_frame() {
     let step = app(|a| a.video.trim.as_ref().map_or(1.0 / 30.0, |t| 1.0 / t.fps.max(1.0)));
     with_player(|p| p.step(step));
@@ -1304,6 +1325,10 @@ pub fn play_label() -> String {
 
 /// Move the playhead, and stop at the end of the kept part.
 pub fn tick() {
+    // The mouse owns the playhead while it scrubs. A lost capture ends that.
+    if app(|a| a.video.trim.as_ref().is_some_and(|t| t.drag == Some(Grip::Head))) && unsafe { GetCapture() } == window() {
+        return;
+    }
     let Some((end, cuts)) = app(|a| a.video.trim.as_ref().map(|t| (t.to, t.cuts.clone()))) else { return };
     let mut stopped = false;
     let mut at = None;
@@ -2121,6 +2146,17 @@ pub fn timeline_rect(area: RECT, dpi: i32) -> RECT {
     RECT { left: area.left + px(40), top: area.bottom - px(112), right: area.right - px(40), bottom: area.bottom - px(48) }
 }
 
+/// Where this time is on the timeline.
+fn strip_x(strip: RECT, seconds: f64, length: f64) -> i32 {
+    strip.left + (seconds / length * (strip.right - strip.left) as f64) as i32
+}
+
+/// What a press at `x` takes hold of: in trim mode the nearer handle within `reach`, else the playhead.
+fn grip(x: i32, from: i32, to: i32, reach: i32, trimming: bool) -> Grip {
+    let (near, grip) = if (x - to).abs() < (x - from).abs() { ((x - to).abs(), Grip::To) } else { ((x - from).abs(), Grip::From) };
+    if trimming && near <= reach { grip } else { Grip::Head }
+}
+
 fn clock(seconds: f64) -> String {
     format!("{}:{:04.1}", seconds as u64 / 60, seconds % 60.0)
 }
@@ -2143,13 +2179,20 @@ fn draw_trim(a: &App, t: &Trim, dc: HDC, area: RECT) {
     if a.fullscreen {
         return; // watching only: no timeline
     }
-    let full = (strip.right - strip.left) as f64;
-    let x = |s: f64| strip.left + (s / t.length * full) as i32;
+    let x = |s: f64| strip_x(strip, s, t.length);
     ui::rounded(dc, strip, px(4) as f32, ui::BAR, Some(ui::LINE));
     for (i, frame) in t.frames.iter().enumerate() {
         let w = (strip.right - strip.left) / 8;
         let r = RECT { left: strip.left + i as i32 * w, right: strip.left + (i as i32 + 1) * w, ..strip };
         blit(dc, frame, r);
+    }
+    let head = x(t.at.clamp(0.0, t.length));
+    let playhead = RECT { left: head - 1, right: head + 1, top: strip.top - px(4), bottom: strip.bottom + px(4) };
+    let line = RECT { top: strip.bottom + px(14), bottom: strip.bottom + px(38), ..area };
+    if !t.trimming {
+        ui::fill(dc, &playhead, ui::TEXT);
+        ui::small(dc, &format!("{} of {}", clock(t.at), clock(t.length)), line, ui::MUTED, DT_CENTER);
+        return;
     }
     // Shade what will be cut, then draw the two handles.
     for (from, to) in [(0.0, t.from), (t.to, t.length)] {
@@ -2168,8 +2211,7 @@ fn draw_trim(a: &App, t: &Trim, dc: HDC, area: RECT) {
         let handle = RECT { left: x(at) - px(6), right: x(at) + px(6), top: strip.top - px(8), bottom: strip.bottom + px(8) };
         ui::rounded(dc, handle, px(5) as f32, ui::ACCENT, Some(ui::TEXT));
     }
-    let head = x(t.at.clamp(0.0, t.length));
-    ui::fill(dc, &RECT { left: head - 1, right: head + 1, top: strip.top - px(4), bottom: strip.bottom + px(4) }, ui::TEXT);
+    ui::fill(dc, &playhead, ui::TEXT);
     // Captions sit just under the timeline, so their ranges are visible.
     for c in &t.captions {
         let r = RECT { left: x(c.from), right: x(c.to), top: strip.bottom + px(4), bottom: strip.bottom + px(8) };
@@ -2180,7 +2222,6 @@ fn draw_trim(a: &App, t: &Trim, dc: HDC, area: RECT) {
         0 => format!("Keep {} to {}  ({:.1} s of {:.1} s)", clock(t.from), clock(t.to), kept, t.length),
         n => format!("Keep {} to {}, {n} cut out  ({:.1} s of {:.1} s)", clock(t.from), clock(t.to), kept, t.length),
     };
-    let line = RECT { top: strip.bottom + px(14), bottom: strip.bottom + px(38), ..area };
     ui::small(dc, &text, line, ui::MUTED, DT_CENTER);
 }
 
@@ -2345,19 +2386,36 @@ fn select_box(a: &mut App, area: RECT, to: POINT) {
 pub fn mouse(area: RECT, msg: u32, wp: WPARAM, at: POINT) -> bool {
     let main = window();
     let (ctrl, shift) = (wp & 0x08 != 0, wp & 0x04 != 0);
-    let dragging_trim = |a: &mut App| {
-        let strip = timeline_rect(area, a.scale);
-        let t = a.video.trim.as_mut()?;
-        let end = t.drag?;
-        let s = ((at.x - strip.left) as f64 / (strip.right - strip.left) as f64 * t.length).clamp(0.0, t.length);
-        if end {
-            t.to = s.max(t.from + 0.5).min(t.length);
-        } else {
-            t.from = s.min(t.to - 0.5).max(0.0);
+    // Move what is held to the mouse.
+    let drag = || {
+        let held = app(|a| {
+            let strip = timeline_rect(area, a.scale);
+            let t = a.video.trim.as_mut()?;
+            let grip = t.drag?;
+            let s = ((at.x - strip.left) as f64 / (strip.right - strip.left) as f64 * t.length).clamp(0.0, t.length);
+            let s = match grip {
+                Grip::Head => {
+                    t.at = s;
+                    s
+                }
+                Grip::From => {
+                    t.from = s.min(t.to - 0.5).max(0.0);
+                    t.from
+                }
+                Grip::To => {
+                    t.to = s.max(t.from + 0.5).min(t.length);
+                    t.to
+                }
+            };
+            Some((grip, s))
+        });
+        // Outside the app() borrow, as with_player needs.
+        if let Some((Grip::Head, s)) = held {
+            scrub(s);
         }
-        Some(if end { t.to } else { t.from })
+        held
     };
-    let trimming = app(|a| a.video.trim.is_some() && !a.fullscreen);
+    let player = app(|a| a.video.trim.is_some() && !a.fullscreen);
     if app(|a| drag_scroll(a, area, msg, wp, at)) {
         unsafe {
             if msg == WM_LBUTTONUP {
@@ -2371,21 +2429,22 @@ pub fn mouse(area: RECT, msg: u32, wp: WPARAM, at: POINT) -> bool {
         return true;
     }
     match msg {
-        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK if trimming => {
+        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK if player => {
             unsafe { SetFocus(main) };
             let grabbed = app(|a| {
                 let strip = timeline_rect(area, a.scale);
+                let reach = 10 * a.scale / 96;
                 let Some(t) = a.video.trim.as_mut() else { return false };
+                t.drag = None; // F11 during a drag hides the release
                 if at.y >= strip.top - 12 && at.y <= strip.bottom + 12 {
-                    // Grab whichever handle is nearer.
-                    let s = (at.x - strip.left) as f64 / (strip.right - strip.left) as f64 * t.length;
-                    t.drag = Some((s - t.to).abs() < (s - t.from).abs());
+                    let [from, to] = [t.from, t.to].map(|s| strip_x(strip, s, t.length));
+                    t.drag = Some(grip(at.x, from, to, reach, t.trimming));
                 }
                 t.drag.is_some()
             });
             if grabbed {
                 unsafe { SetCapture(main) };
-                app(dragging_trim);
+                drag();
             }
         }
         WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
@@ -2417,8 +2476,8 @@ pub fn mouse(area: RECT, msg: u32, wp: WPARAM, at: POINT) -> bool {
                 open_selected();
             }
         }
-        WM_MOUSEMOVE if wp & 1 != 0 && trimming => {
-            app(dragging_trim);
+        WM_MOUSEMOVE if wp & 1 != 0 && player => {
+            drag();
         }
         WM_MOUSEMOVE if wp & 1 != 0 => {
             app(|a| {
@@ -2429,15 +2488,16 @@ pub fn mouse(area: RECT, msg: u32, wp: WPARAM, at: POINT) -> bool {
             });
             crate::selection_changed();
         }
-        WM_LBUTTONUP if trimming => {
+        WM_LBUTTONUP if player => {
             unsafe { ReleaseCapture() };
-            let moved = app(dragging_trim);
+            let held = drag();
             app(|a| {
                 if let Some(t) = &mut a.video.trim {
                     t.drag = None;
                 }
             });
-            if let Some(s) = moved {
+            // A moved handle stops the clip and shows the new edge.
+            if let Some((Grip::From | Grip::To, s)) = held {
                 with_player(|p| {
                     p.pause();
                     p.seek(s);
@@ -2497,6 +2557,19 @@ pub fn upload_site(youtube: bool) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_trim_mode_grabs_a_handle_and_only_near_it() {
+        use super::{Grip, grip};
+        for x in [0, 100, 105, 300, 500] {
+            assert_eq!(grip(x, 100, 500, 10, false), Grip::Head);
+        }
+        assert_eq!(grip(110, 100, 500, 10, true), Grip::From);
+        assert_eq!(grip(492, 100, 500, 10, true), Grip::To);
+        assert_eq!(grip(111, 100, 500, 10, true), Grip::Head);
+        assert_eq!(grip(300, 100, 500, 10, true), Grip::Head);
+        assert_eq!(grip(106, 100, 108, 10, true), Grip::To, "the nearer of two close handles");
+    }
+
     /// A recording of a still screen has few pictures, but the GIF lasts as long as the clip.
     #[test]
     fn a_gif_keeps_the_time_of_skipped_frames() {
