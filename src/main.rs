@@ -445,11 +445,6 @@ fn open_with() {
     unsafe { SHOpenWithDialog(window(), &info) };
 }
 
-fn set_title(text: &str) {
-    let main = window();
-    unsafe { SetWindowTextW(main, wide(text).as_ptr()) };
-}
-
 pub fn repaint() {
     let main = window();
     unsafe { InvalidateRect(main, null(), 0) };
@@ -490,7 +485,6 @@ fn open_path(path: &Path) {
     match gfx::load(path) {
         Ok(img) => {
             load_image(img);
-            set_title(&format!("ScreenRust - {}", path.file_name().unwrap_or_default().to_string_lossy()));
             show_window();
         }
         Err(e) => {
@@ -591,7 +585,6 @@ pub fn finish(result: Option<Bitmap>) {
     layout();
     load_image(outlined(img));
     app(|a| a.dirty = true);
-    set_title("ScreenRust");
     if !quiet {
         show_window(); // on screen first; copying and saving follow
         unsafe { UpdateWindow(main) };
