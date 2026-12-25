@@ -62,20 +62,20 @@ const NO_FOOTER: Bar = Bar { lines: &[], drop: &[] };
 /// The player before Trim is pressed.
 const WATCH_FOOTER: Bar = Bar {
     lines: &[Line {
-        left: &[(TRIM_CANCEL, 60), (0, 6), (PLAY_PAUSE, 66), (STEP, 52), (VOLUME, 60)],
+        left: &[(TRIM_CANCEL, 60), (0, 6), (PLAY_PAUSE, 66), (STEP, 52), (VOLUME, 60), (MUTE, 68)],
         right: &[(TRIM, 60)],
     }],
-    drop: &[STEP, VOLUME],
+    drop: &[STEP, VOLUME, MUTE],
 };
 const TRIM_FOOTER: Bar = Bar {
     lines: &[Line {
         left: &[
-            (TRIM_CANCEL, 60), (0, 6), (PLAY_PAUSE, 66), (STEP, 52), (VOLUME, 60), (0, 6), (TRIM_CUT, 72),
+            (TRIM_CANCEL, 60), (0, 6), (PLAY_PAUSE, 66), (STEP, 52), (VOLUME, 60), (MUTE, 68), (0, 6), (TRIM_CUT, 72),
             (TRIM_UNDO, 82), (CAPTION, 76), (GIF, 48), (0, 6), (TRIM_SOUND, 104),
         ],
         right: &[(TRIM_SAVE, 112)],
     }],
-    drop: &[STEP, VOLUME, GIF, CAPTION, TRIM_SOUND],
+    drop: &[STEP, VOLUME, MUTE, GIF, CAPTION, TRIM_SOUND],
 };
 pub const TOOLS: [i32; 9] = [PEN, PENCIL, HIGHLIGHT, ERASER, SHAPES, COLOR, SIZE, GUIDES, CROP];
 /// What can be done with the chosen clips or screenshots, in groups. Id 0 is a gap.

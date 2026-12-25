@@ -160,6 +160,7 @@ const BATCH_CLIP: i32 = 255;
 const COPY_LINKS: i32 = 256;
 const COPY_BATCH: i32 = 257;
 const NEW_BATCH: i32 = 258;
+const MUTE: i32 = 259;
 const WEBHOOK_LIMIT: i32 = 470; // + index into video::WEBHOOK_LIMITS
 
 pub struct App {
@@ -195,6 +196,7 @@ pub struct App {
     saved_style: u32,     // window style before fullscreen
     saved_place: Option<WINDOWPLACEMENT>, // where the window was before fullscreen
     pub volume: u32,      // player volume, percent
+    pub muted: bool,      // the player makes no sound; the clip keeps its own
 }
 
 impl App {
@@ -252,7 +254,7 @@ fn new_app() -> App {
         colors: [3, 0, 5, 3], sizes: [2, 2, 3, 2], shape: ShapeKind::Rect, fill: None, selected: None,
         cropping: None, guide: None, zoom: None, pan: (0, 0), drag: Drag::None, dirty: false,
         auto_path: None, busy: false, from_shortcut: false, was_visible: true, snip: None, video: video::State::default(), rebinding: 0,
-        fullscreen: false, saved_style: 0, saved_place: None, volume: 100,
+        fullscreen: false, saved_style: 0, saved_place: None, volume: 100, muted: false,
     }
 }
 
@@ -762,6 +764,7 @@ fn label(id: i32) -> String {
         GIF => "GIF".into(),
         CAPTION => "Caption".into(),
         VOLUME => format!("{}%", a.volume),
+        MUTE => if a.muted { "Unmute".into() } else { "Mute".into() },
         STEP => "Step".into(),
         TRIM_SAVE => "Save trimmed".into(),
         TRIM_CUT => "Cut out".into(),
@@ -1469,6 +1472,7 @@ fn command(id: i32) {
         GIF => video::export_gif(),
         CAPTION => video::caption_menu(),
         VOLUME => video::cycle_volume(),
+        MUTE => video::toggle_player_mute(),
         STEP => video::step_frame(),
         UPLOAD => {
             let discord = if library::discord_webhook().is_some() {
@@ -2253,7 +2257,7 @@ mod preview {
                         ZOOM_OUT => "-", ZOOM => "Fit", ZOOM_IN => "+", PEN => "Pen", PENCIL => "Pencil",
                         HIGHLIGHT => "Marker", ERASER => "Eraser", SHAPES => "Shapes", COLOR => "Red",
                         SIZE => "4 px", GUIDES => "Guides",
-                        SEARCH => "Search", SORT => "Newest", VOLUME => "100%", STEP => "Step", GIF => "GIF", CAPTION => "Caption", _ => "Crop",
+                        SEARCH => "Search", SORT => "Newest", VOLUME => "100%", MUTE => "Mute", STEP => "Step", GIF => "GIF", CAPTION => "Caption", _ => "Crop",
                     }
     }
 

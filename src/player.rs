@@ -73,6 +73,12 @@ impl Player {
         self.playing = false;
     }
 
+    /// Stand still while the slider moves; `playing` stays, so `play` goes on from there.
+    /// Each seek of a running clip takes about 0.2 s, and a drag would queue seconds of them.
+    pub fn hold(&self) {
+        let _ = unsafe { self.media.Pause() };
+    }
+
     pub fn seek(&self, seconds: f64) {
         let at = PROPVARIANT::from((seconds.max(0.0) * SECOND) as i64);
         // Ignored until the file has finished opening.
@@ -81,6 +87,10 @@ impl Player {
 
     pub fn volume(&self, percent: u32) {
         let _ = unsafe { self.media.SetVolume(percent.min(100) as f32 / 100.0) };
+    }
+
+    pub fn mute(&self, muted: bool) {
+        let _ = unsafe { self.media.SetMute(BOOL::from(muted)) };
     }
 
     /// One frame forward, paused.
@@ -110,6 +120,74 @@ impl Drop for Player {
         unsafe {
             let _ = self.media.Shutdown();
             DestroyWindow(self.surface);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    /// Wait for `done`, at most `limit`, while the player's messages run.
+    fn pump(limit: Duration, done: impl Fn() -> bool) -> Duration {
+        let start = Instant::now();
+        while !done() && start.elapsed() < limit {
+            unsafe {
+                let mut m: MSG = std::mem::zeroed();
+                while PeekMessageW(&mut m, null_mut(), 0, 0, PM_REMOVE) != 0 {
+                    DispatchMessageW(&m);
+                }
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        start.elapsed()
+    }
+
+    /// Opens a window: cargo test --release dragging_back -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn dragging_back_does_not_queue_seeks() {
+        crate::media::startup().unwrap();
+        let clip = std::env::temp_dir().join(format!("screenrust-drag-{}.mp4", std::process::id()));
+        let format = crate::media::Format { width: 1920, height: 1080, fps: 60, bitrate: 12_000_000 };
+        let writer = crate::media::Writer::create(&clip, format, false, false).unwrap();
+        let mut picture = vec![128u8; 1920 * 1080 * 3 / 2];
+        for i in 0..600usize {
+            for (n, p) in picture[..1920 * 1080].iter_mut().enumerate() {
+                *p = ((n / 1920 + i * 3) ^ (n % 1920 + i * 5)) as u8;
+            }
+            writer.video(&picture, i as u64).unwrap();
+        }
+        writer.finish().unwrap();
+        unsafe {
+            let parent = CreateWindowExW(
+                0, wide("STATIC").as_ptr(), null(), WS_POPUP | WS_VISIBLE, 0, 0, 640, 360, null_mut(), null_mut(),
+                GetModuleHandleW(null()), null(),
+            );
+            let mut p = Player::open(parent, &clip, RECT { left: 0, top: 0, right: 640, bottom: 360 }).unwrap();
+            p.mute(true);
+            let at = |p: &Player| p.position().unwrap_or(0.0);
+            p.play();
+            pump(Duration::from_secs(10), || at(&p) > 0.2);
+            p.seek(8.0);
+            pump(Duration::from_secs(10), || at(&p) > 8.2);
+            // One second of dragging from 8 s back to 1 s, a mouse move every 8 ms.
+            p.hold();
+            for i in 1..=125 {
+                p.seek(8.0 - i as f64 * 7.0 / 125.0);
+                pump(Duration::from_millis(8), || false);
+            }
+            p.play();
+            // Queued seeks would still be running after two seconds, far from 1 s.
+            pump(Duration::from_secs(2), || false);
+            let later = at(&p);
+            assert!(p.media.GetMute().unwrap().as_bool(), "muted before the file had opened");
+            drop(p);
+            DestroyWindow(parent);
+            std::fs::remove_file(clip).unwrap();
+            println!("two seconds after a drag to 1 s: {later:.2} s");
+            assert!((1.8..3.2).contains(&later), "it plays on from there: {later}");
         }
     }
 }

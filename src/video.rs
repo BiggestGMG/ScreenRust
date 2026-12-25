@@ -1217,8 +1217,9 @@ pub fn open_trim() {
             return;
         }
     };
-    let volume = app(|a| a.volume);
+    let (volume, muted) = app(|a| (a.volume, a.muted));
     player.volume(volume);
+    player.mute(muted);
     // Outside the app() borrow: opening the file is a COM call that can dispatch messages.
     let sound = media::has_audio(&path);
     app(|a| {
@@ -1255,17 +1256,20 @@ pub fn start_trim() {
     crate::redraw_all();
 }
 
-/// Show this time. A clip that was playing goes on from there.
-fn scrub(to: f64) {
+/// The mouse let go of the playhead: a clip that was playing goes on from there.
+fn end_scrub() {
     with_player(|p| {
-        p.seek(to);
         if p.playing {
-            p.play(); // it may have run off the end while the mouse held it there
+            p.play();
         }
     });
 }
 
 pub fn play_pause() {
+    // Space during a drag would run the clip under the seeks.
+    if app(|a| a.video.trim.as_ref().is_some_and(|t| t.drag.is_some())) && unsafe { GetCapture() } == window() {
+        return;
+    }
     let restart = app(|a| a.video.trim.as_ref().filter(|t| t.at >= t.to - 0.15).map(|t| t.from));
     with_player(|p| {
         if p.playing {
@@ -1312,6 +1316,15 @@ pub fn cycle_volume() {
     crate::redraw_button(crate::VOLUME);
 }
 
+pub fn toggle_player_mute() {
+    let muted = app(|a| {
+        a.muted = !a.muted;
+        a.muted
+    });
+    with_player(|p| p.mute(muted));
+    crate::redraw_button(crate::MUTE);
+}
+
 pub fn step_frame() {
     let step = app(|a| a.video.trim.as_ref().map_or(1.0 / 30.0, |t| 1.0 / t.fps.max(1.0)));
     with_player(|p| p.step(step));
@@ -1326,8 +1339,12 @@ pub fn play_label() -> String {
 /// Move the playhead, and stop at the end of the kept part.
 pub fn tick() {
     // The mouse owns the playhead while it scrubs. A lost capture ends that.
-    if app(|a| a.video.trim.as_ref().is_some_and(|t| t.drag == Some(Grip::Head))) && unsafe { GetCapture() } == window() {
-        return;
+    if app(|a| a.video.trim.as_ref().is_some_and(|t| t.drag == Some(Grip::Head))) {
+        if unsafe { GetCapture() } == window() {
+            return;
+        }
+        app(|a| a.video.trim.as_mut().map(|t| t.drag = None));
+        end_scrub();
     }
     let Some((end, cuts)) = app(|a| a.video.trim.as_ref().map(|t| (t.to, t.cuts.clone()))) else { return };
     let mut stopped = false;
@@ -2411,7 +2428,7 @@ pub fn mouse(area: RECT, msg: u32, wp: WPARAM, at: POINT) -> bool {
         });
         // Outside the app() borrow, as with_player needs.
         if let Some((Grip::Head, s)) = held {
-            scrub(s);
+            with_player(|p| p.seek(s));
         }
         held
     };
@@ -2444,6 +2461,9 @@ pub fn mouse(area: RECT, msg: u32, wp: WPARAM, at: POINT) -> bool {
             });
             if grabbed {
                 unsafe { SetCapture(main) };
+                if app(|a| a.video.trim.as_ref().is_some_and(|t| t.drag == Some(Grip::Head))) {
+                    with_player(|p| p.hold()); // once: a pause for every move queues up too
+                }
                 drag();
             }
         }
@@ -2496,6 +2516,9 @@ pub fn mouse(area: RECT, msg: u32, wp: WPARAM, at: POINT) -> bool {
                     t.drag = None;
                 }
             });
+            if let Some((Grip::Head, _)) = held {
+                end_scrub();
+            }
             // A moved handle stops the clip and shows the new edge.
             if let Some((Grip::From | Grip::To, s)) = held {
                 with_player(|p| {
